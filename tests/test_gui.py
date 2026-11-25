@@ -1,0 +1,1188 @@
+"""Optional offscreen Qt widget regressions; no desktop/account interaction."""
+
+from dataclasses import replace
+import importlib.util
+import json
+import os
+from pathlib import Path
+import unittest
+import tempfile
+import time
+from unittest.mock import patch
+
+from soundbooth_backup.desktop import DesktopState
+from soundbooth_backup.inventory import LocalBackup
+from soundbooth_backup.models import Book, Chapter, LibraryEntry
+from soundbooth_backup.service import BookProgress
+from tests.test_session import token_fixture
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
+if QT_AVAILABLE:
+    from PySide6.QtCore import Qt, QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication, QLineEdit
+    from soundbooth_backup.gui import MainWindow
+
+
+class FakeController:
+    root = Path("/tmp/gui-fixture")
+
+    def __init__(self):
+        self.state = DesktopState(
+            busy=False,
+            phase="idle",
+            message="Ready",
+            entries=(
+                LibraryEntry("a", "Alpha", "Author", "Series", "Season 1", "1"),
+                LibraryEntry("b", "Beta", "Author", "Series", "Season 1", "2"),
+            ),
+            outputs=(),
+            logs=(),
+            error=None,
+        )
+        self.calls = []
+        self.closed = False
+        self.prioritized = ""
+        self.prefetches = []
+
+    def snapshot(self):
+        return self.state
+
+    def load_library(self, *args):
+        self.calls.append(("library", args))
+
+    def backup_selected(self, *args):
+        self.calls.append(("backup", args))
+
+    def load_details(self, *args):
+        self.calls.append(("details", args))
+
+    def show_cached_details(self, book_id):
+        self.calls.append(("cached details", (book_id,)))
+        return False
+
+    def prioritize_details(self, book_id):
+        if self.state.busy:
+            self.calls.append(("cached details", (book_id,)))
+        elif book_id != self.prioritized:
+            self.calls.append(("details", ("", book_id)))
+        self.prioritized = book_id
+
+    def prefetch_library(self, *args):
+        self.prefetches.append(args)
+
+    def change_root(self, root):
+        self.root = root
+
+    def refresh_local(self, *args):
+        self.calls.append(("local", args))
+
+    def verify_selected(self, *args):
+        self.calls.append(("verify", args))
+
+    def clear_cache(self, *args):
+        self.calls.append(("clear cache", args))
+
+    def delete_selected(self, *args):
+        self.calls.append(("delete", args))
+
+    def cancel(self):
+        self.calls.append(("cancel", ()))
+
+    def close(self):
+        self.closed = True
+
+    def shutdown(self):
+        self.closed = True
+
+
+@unittest.skipUnless(QT_AVAILABLE, "Install the optional gui extra to run Qt tests")
+class GuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.shutdown()
+
+    def setUp(self):
+        self.controller = FakeController()
+        self.window = MainWindow(self.controller)
+        self.window.timer.stop()
+        self.controller.calls.clear()
+
+    def tearDown(self):
+        self.controller.state = replace(self.controller.state, busy=False)
+        self.window._pending_close = False
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_startup_loads_local_library_without_token(self):
+        self.window._local_root = None
+        self.window._poll()
+        self.assertEqual(self.controller.calls[-1], ("local", (self.controller.root,)))
+        count = len(self.controller.calls)
+        self.window._poll()
+        self.assertEqual(len(self.controller.calls), count)
+
+    def test_startup_shows_saved_seasons_with_no_backups_or_cookie(self):
+        from soundbooth_backup.desktop import DesktopController
+
+        entries = (
+            LibraryEntry("a", "First purchase", series="Series", season="Season 1"),
+            LibraryEntry("b", "Second purchase", series="Series", season="Season 2"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".soundbooth").mkdir()
+            (root / ".soundbooth/library.json").write_text(
+                json.dumps({"entries": [e.to_dict() for e in entries], "session_fingerprint": "a" * 64})
+            )
+            controller = DesktopController(root)
+            with patch("soundbooth_backup.desktop.NetworkClient", side_effect=AssertionError("No network")):
+                window = MainWindow(controller)
+                window.timer.stop()
+                try:
+                    deadline = time.monotonic() + 3
+                    while controller.snapshot().busy and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertFalse(controller.snapshot().busy)
+                    window._poll()
+                    self.assertIsNone(controller.snapshot().error)
+                    self.assertEqual(controller.snapshot().local_backups, ())
+                    self.assertEqual(
+                        set(window.library._group_members), {("Series", "Season 1"), ("Series", "Season 2")}
+                    )
+                    self.assertEqual(set(window.library._book_items), {"a", "b"})
+                finally:
+                    window.close()
+                    window.deleteLater()
+                    controller.shutdown()
+
+    def test_progress_bars_hide_after_run_but_failures_remain_visible(self):
+        pane = self.window.library
+        group_key = ("Series", "Season 1")
+
+        def hidden(widgets, expected):
+            for widget in widgets:
+                self.assertEqual(widget.isHidden(), expected)
+
+        self.window._poll()
+        hidden(pane._step_widgets["a"], True)
+        hidden(pane._group_progress_widgets[group_key][0], True)
+        self.controller.state = replace(
+            self.controller.state,
+            busy=True,
+            phase="backing up",
+            book_progress=(BookProgress("a", 8, 8, "published"), BookProgress("b", 8, 8, "reused")),
+        )
+        self.window._poll()
+        hidden(pane._step_widgets["a"], False)
+        hidden(pane._step_widgets["b"], False)
+        hidden(pane._group_progress_widgets[group_key][0], False)
+        self.controller.state = replace(self.controller.state, busy=False, phase="complete")
+        self.window._poll()
+        hidden(pane._step_widgets["a"], True)
+        hidden(pane._step_widgets["b"], True)
+        hidden(pane._group_progress_widgets[group_key][0], True)
+        self.controller.state = replace(self.controller.state, busy=True, phase="loading book details")
+        self.window._poll()
+        hidden(pane._step_widgets["a"], True)
+        hidden(pane._group_progress_widgets[group_key][0], True)
+        self.controller.state = replace(
+            self.controller.state,
+            busy=False,
+            phase="failed",
+            book_progress=(BookProgress("a", 8, 8, "published"), BookProgress("b", 3, 8, "failed")),
+        )
+        self.window._poll()
+        hidden(pane._step_widgets["a"], True)
+        hidden(pane._step_widgets["b"], False)
+        hidden(pane._group_progress_widgets[group_key][0], False)
+
+    def test_backup_settings_toggle_only_expands_the_controls(self):
+        pane = self.window.library
+        self.assertTrue(pane.options_body.isHidden())
+        self.assertEqual(pane.settings_toggle.arrowType(), Qt.ArrowType.RightArrow)
+        pane.settings_toggle.click()
+        self.assertFalse(pane.options_body.isHidden())
+        self.assertEqual(pane.settings_toggle.arrowType(), Qt.ArrowType.DownArrow)
+        pane.interval.setValue(4)
+        pane.settings_toggle.click()
+        self.assertTrue(pane.options_body.isHidden())
+        self.assertEqual(pane.network_settings().interval, 4)
+
+    def test_startup_waits_for_remembered_folder_before_scanning(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+
+        preferences = Mock()
+        preferences.restore = Future()
+        preferences.poll.return_value = ""
+        controller = FakeController()
+        window = MainWindow(controller, preferences)
+        try:
+            self.assertEqual(controller.calls, [])
+            preferences.restore.set_result(({"download_root": "/saved/downloads"}, "", ""))
+            window._poll()
+            self.assertEqual(controller.calls[-1], ("local", (Path("/saved/downloads"),)))
+        finally:
+            window.close()
+            window.deleteLater()
+
+    def test_library_selection_survives_filter_and_hidden_items_are_backed_up(self):
+        self.window.library.token.setText(token_fixture())
+        self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.window.library.search.setText("Beta")
+        self.assertTrue(self.window.library._book_items["a"].isHidden())
+        self.assertFalse(self.window.library._book_items["b"].isHidden())
+        self.window.library._check_visible(True)
+        self.assertEqual(self.window.library.selection_count.text(), "2 checked")
+        self.window.library._backup()
+        self.assertEqual(self.controller.calls[-1][1][1], ["a", "b"])
+        self.window.library.search.clear()
+        self.assertEqual(self.window.library._book_items["a"].checkState(0), Qt.CheckState.Checked)
+        self.window.library._clear_selection()
+        self.assertEqual(self.window.library.selection_count.text(), "0 checked")
+
+    def test_same_size_library_change_replaces_old_rows_and_selection(self):
+        self.window.library._check_visible(True)
+        self.controller.state = replace(
+            self.controller.state, entries=(LibraryEntry("c", "Gamma"), LibraryEntry("d", "Delta"))
+        )
+        self.window._poll()
+        self.assertEqual(self.window.library.table.topLevelItem(0).child(0).text(0), "Gamma")
+        self.assertEqual(self.window.library.selection_count.text(), "0 checked")
+
+    def test_native_season_checkbox_selects_children_and_tracks_partial_state(self):
+        group = self.window.library.table.topLevelItem(0)
+        self.assertTrue(group.flags() & Qt.ItemFlag.ItemIsAutoTristate)
+        group.setCheckState(0, Qt.CheckState.Checked)
+        self.assertEqual(self.window.library.selection_count.text(), "2 checked")
+        self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Unchecked)
+        self.assertEqual(group.checkState(0), Qt.CheckState.PartiallyChecked)
+        self.assertEqual(self.window.library.selection_count.text(), "1 checked")
+        group.setCheckState(0, Qt.CheckState.Unchecked)
+        self.assertEqual(self.window.library.selection_count.text(), "0 checked")
+
+    def test_season_toggle_includes_filtered_children_and_never_mixes_series(self):
+        self.controller.state = replace(
+            self.controller.state,
+            entries=(
+                *self.controller.state.entries,
+                LibraryEntry("c", "Gamma", series="Other series", season="Season 1"),
+                LibraryEntry("d", "Delta", series="Series", season="Season 2"),
+                LibraryEntry("e", "Epsilon", series="Series"),
+            ),
+        )
+        self.window._poll()
+        self.assertEqual(self.window.library.table.topLevelItemCount(), 4)
+        self.window.library.search.setText("Alpha")
+        group = self.window.library._book_items["a"].parent()
+        group.setCheckState(0, Qt.CheckState.Checked)
+        self.assertEqual(self.window.library._selected_ids, {"a", "b"})
+        self.assertTrue(self.window.library._book_items["b"].isHidden())
+        self.window.library.search.clear()
+        self.assertEqual(group.checkState(0), Qt.CheckState.Checked)
+        self.assertFalse(self.window.library._book_items["c"].checkState(0) == Qt.CheckState.Checked)
+        self.window.library.search.setText("Alpha")
+        self.window.library._clear_selection()
+        self.assertEqual(group.checkState(0), Qt.CheckState.Unchecked)
+        self.assertEqual(self.window.library._selected_ids, set())
+
+    def test_mouse_and_keyboard_operate_native_book_and_season_checkboxes(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
+
+        self.window.show()
+        self.app.processEvents()
+        tree = self.window.library.table
+        leaf = self.window.library._book_items["a"]
+        tree.setCurrentItem(leaf)
+        option = QStyleOptionViewItem()
+        option.initFrom(tree.viewport())
+        tree.itemDelegate().initStyleOption(option, tree.indexFromItem(leaf))
+        option.rect = tree.visualItemRect(leaf)
+        checkbox = tree.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, tree)
+        self.assertTrue(checkbox.isValid())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=checkbox.center())
+        self.assertEqual(self.window.library.selection_count.text(), "1 checked")
+        self.assertEqual(leaf.parent().checkState(0), Qt.CheckState.PartiallyChecked)
+        tree.setFocus()
+        QTest.keyClick(tree, Qt.Key.Key_Space)
+        self.assertEqual(self.window.library.selection_count.text(), "0 checked")
+        tree.setCurrentItem(leaf.parent())
+        QTest.keyClick(tree, Qt.Key.Key_Space)
+        self.assertEqual(self.window.library.selection_count.text(), "2 checked")
+        self.assertEqual(leaf.parent().checkState(0), Qt.CheckState.Checked)
+
+    def test_macos_native_renderer_paints_distinct_checkbox_states_in_their_rows(self):
+        if self.app.style().objectName() != "macos":
+            self.skipTest("Run with QT_QPA_PLATFORM=cocoa on macOS to exercise native rendering")
+        from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
+        from PySide6.QtTest import QTest
+
+        self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.window.show()
+        self.assertTrue(QTest.qWaitForWindowExposed(self.window))
+        self.app.processEvents()
+        tree = self.window.library.table
+        image = tree.viewport().grab().toImage()
+        ratio = image.devicePixelRatio()
+        renders = []
+        for item in (
+            self.window.library._book_items["b"],
+            self.window.library._book_items["a"],
+            tree.topLevelItem(0),
+        ):
+            option = QStyleOptionViewItem()
+            option.initFrom(tree.viewport())
+            tree.itemDelegateForColumn(0).initStyleOption(option, tree.indexFromItem(item))
+            option.rect = tree.visualItemRect(item)
+            rect = tree.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, tree)
+            crop = image.copy(
+                round(rect.x() * ratio),
+                round(rect.y() * ratio),
+                round(rect.width() * ratio),
+                round(rect.height() * ratio),
+            )
+            colors = {crop.pixel(x, y) for x in range(crop.width()) for y in range(crop.height())}
+            self.assertGreater(len(colors), 3, "Checkbox region contains only an unpainted background")
+            renders.append(bytes(crop.constBits()))
+        self.assertEqual(len(set(renders)), 3, "Unchecked, checked, and partial indicators must differ")
+
+    def test_library_actions_require_checks_and_ignore_the_highlighted_book(self):
+        row = LocalBackup(
+            entry=self.controller.state.entries[1],
+            manifest=Path("/saved/manifest.json"),
+            audiobook=Path("/saved/Author - Beta.m4b"),
+            status="downloaded",
+        )
+        self.controller.state = replace(self.controller.state, local_backups=(row,))
+        self.window._poll()
+        self.window.library.table.setCurrentItem(self.window.library._book_items["b"])
+        for _ in range(3):
+            self.window._poll()
+        self.assertEqual(self.window.library._highlighted_id(), "b")
+        self.assertEqual(self.window.library._step_indicators["b"][1].text(), "Downloaded")
+        self.assertFalse(hasattr(self.window, "tabs"))
+        self.assertFalse(hasattr(self.window, "completed"))
+        self.assertFalse(self.window.library.verify_button.isEnabled())
+        self.window.library._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
+        self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
+        self.assertTrue(self.window.library.verify_button.isEnabled())
+        self.window.library._verify_checked()
+        self.assertEqual(self.controller.calls[-1], ("verify", (["b"],)))
+
+    def test_loading_library_passes_selected_download_folder_for_reconciliation(self):
+        self.window.library.root_edit.setText("/tmp/user-downloads")
+        self.window.library.token.setText(token_fixture())
+        self.window.library._load_library()
+        self.assertEqual(self.controller.calls[-1][0], "library")
+        self.assertEqual(self.controller.calls[-1][1][2], Path("/tmp/user-downloads"))
+
+    def test_continue_uses_checks_and_sidebar_open_uses_the_highlight(self):
+        self.window.library.token.setText(token_fixture())
+        row = LocalBackup(
+            entry=self.controller.state.entries[0],
+            manifest=Path("/saved/manifest.json"),
+            audiobook=Path("/saved/Author - Alpha.m4b"),
+            run_id="original-run",
+            status="failed",
+        )
+        self.controller.state = replace(self.controller.state, local_backups=(row,))
+        self.window._poll()
+        self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
+        self.assertFalse(hasattr(self.window.library, "continue_button"))
+        self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.window.library.table.setCurrentItem(self.window.library._book_items["b"])
+        self.assertTrue(self.window.library.backup_action.isEnabled())
+        self.window.library._backup()
+        self.assertEqual(self.controller.calls[-1][0], "backup")
+        self.assertEqual(self.controller.calls[-1][1][1], ["a"])
+        with patch("soundbooth_backup.gui_library.QDesktopServices.openUrl") as opened:
+            self.assertFalse(self.window.library.open_book_button.isEnabled())
+            self.window.library._open_book()
+            opened.assert_not_called()
+            self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
+            self.assertTrue(self.window.library.open_book_button.isEnabled())
+            self.window.library._open_book()
+            self.assertEqual(opened.call_args.args[0].toLocalFile(), "/saved/Author - Alpha.m4b")
+
+    def test_option_two_separates_folder_actions_checked_actions_and_sidebar_open(self):
+        self.window.show()
+        self.app.processEvents()
+        pane = self.window.library
+        folder = pane.root_edit.mapTo(self.window, pane.root_edit.rect().center())
+        for button in (pane.open_folder_button, pane.clear_cache_button):
+            center = button.mapTo(self.window, button.rect().center())
+            self.assertLess(abs(center.y() - folder.y()), 3)
+        table_bottom = pane.table.mapTo(self.window, pane.table.rect().bottomRight()).y()
+        for button in (pane.verify_button, pane.delete_button, pane.backup_button):
+            self.assertGreater(button.mapTo(self.window, button.rect().center()).y(), table_bottom)
+        self.assertIs(pane.open_book_button.parentWidget(), pane.detail_text.parentWidget())
+        self.assertFalse(pane.verify_button.isEnabled())
+        self.assertFalse(hasattr(pane, "continue_button"))
+        self.assertFalse(pane.backup_action.isEnabled())
+        self.assertTrue(pane.clear_cache_button.isEnabled())
+
+    def test_verify_passes_all_checked_books_even_when_filtered_and_highlight_changes(self):
+        rows = tuple(
+            LocalBackup(
+                entry=entry,
+                manifest=Path(f"/saved/{entry.id}/manifest.json"),
+                audiobook=Path(f"/saved/{entry.id}.m4b"),
+            )
+            for entry in self.controller.state.entries
+        )
+        self.controller.state = replace(self.controller.state, local_backups=rows)
+        self.window._poll()
+        pane = self.window.library
+        pane._check_visible(True)
+        pane.search.setText("Alpha")
+        pane.table.setCurrentItem(pane._book_items["a"])
+        pane._verify_checked()
+        self.assertEqual(self.controller.calls[-1], ("verify", (["a", "b"],)))
+
+    def test_busy_controls_disable_and_logs_and_local_errors_remain_visible(self):
+        self.controller.state = replace(
+            self.controller.state, busy=True, logs=tuple(f"Line {i}" for i in range(510))
+        )
+        self.window._poll()
+        self.assertFalse(self.window.library.backup_action.isEnabled())
+        self.assertFalse(self.window.library.pick_root.isEnabled())
+        self.assertTrue(self.window.library.table.isEnabled())
+        self.assertTrue(self.window.library.search.isEnabled())
+        self.assertTrue(self.window.cancel_button.isEnabled())
+        self.assertFalse(self.window.library.verify_button.isEnabled())
+        self.assertFalse(hasattr(self.window.library, "continue_button"))
+        self.assertLessEqual(self.window.log_view.blockCount(), 500)
+        self.window._show_error(ValueError("Select an output first"))
+        self.window._poll()
+        self.assertEqual(self.window.error_label.text(), "Select an output first")
+
+    def test_backup_progress_tracks_original_run_while_tree_remains_interactive(self):
+        self.window.library.token.setText(token_fixture())
+        self.controller.state = replace(
+            self.controller.state,
+            busy=True,
+            phase="backing up",
+            book_progress=(
+                BookProgress("a", 8, 8, "published", "Backup complete"),
+                BookProgress("b", 3, 10, "running", "download, verify", ("download", "verify")),
+            ),
+        )
+        self.window._poll()
+        self.assertEqual(self.window.progress_label.text(), "Tasks completed 11/18 · 7 remaining")
+        self.assertEqual((self.window.progress.value(), self.window.progress.maximum()), (11, 18))
+        bar, label = self.window.library._step_widgets["b"]
+        self.assertEqual((bar.value(), bar.maximum(), label.text()), (3, 10, "3/10"))
+        self.assertIn("download", bar.toolTip())
+        icon, stage_label = self.window.library._step_indicators["b"]
+        self.assertEqual(stage_label.text(), "Downloading")
+        self.assertFalse(icon.pixmap().isNull())
+        self.assertEqual(stage_label.toolTip(), "download, verify")
+        self.assertEqual(self.window.library.table.headerItem().text(4), "Backup Progress")
+        self.window.library.search.setText("Beta")
+        self.window.library._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
+        self.window.library.table.setCurrentItem(self.window.library._book_items["b"])
+        self.window._poll()
+        self.assertTrue(self.window.library.table.isEnabled())
+        self.assertFalse(self.window.library.backup_action.isEnabled())
+        self.assertIn("next action", self.window.library.selection_note.text())
+        self.assertEqual(self.window.progress_label.text(), "Tasks completed 11/18 · 7 remaining")
+        self.assertEqual(self.controller.calls[-1][0], "cached details")
+        self.window.library.search.clear()
+        self.controller.state = replace(
+            self.controller.state,
+            busy=False,
+            book_progress=(
+                BookProgress("a", 8, 8, "published", "Backup complete"),
+                BookProgress("b", 3, 10, "failed", "Unavailable chapter"),
+            ),
+        )
+        self.window._poll()
+        self.assertEqual(self.window.library._step_widgets["b"][1].text(), "3/10 · failed")
+        self.assertEqual(self.window.progress.value(), 11)
+        self.assertEqual(self.window.library._step_indicators["b"][1].text(), "Failed")
+
+    def test_stage_indicators_prioritize_active_work_and_terminal_outcomes(self):
+        from soundbooth_backup.qt_progress import progress_indicator
+        from PySide6.QtWidgets import QStyle
+
+        for steps, expected in (
+            (("download", "verify"), "Downloading"),
+            (("download", "cover_verify"), "Downloading"),
+            (("cover_download",), "Downloading"),
+            (("build", "download"), "Encoding"),
+            (("validate", "build"), "Checking"),
+            (("publish", "validate"), "Saving"),
+            (("fetch",), "Metadata"),
+            ((), "Queued"),
+        ):
+            row = BookProgress("a", status="running", active_steps=steps)
+            self.assertEqual(progress_indicator(row)[1], expected)
+        for status, expected in (
+            ("published", "Completed"),
+            ("failed", "Failed"),
+            ("cancelled", "Cancelled"),
+        ):
+            row = BookProgress("a", status=status, active_steps=("download",))
+            self.assertEqual(progress_indicator(row)[1], expected)
+        self.assertEqual(
+            progress_indicator(BookProgress("a", status="reused")),
+            (QStyle.StandardPixmap.SP_MessageBoxInformation, "Reused"),
+        )
+
+    def test_failed_run_shows_finished_even_when_tasks_or_metadata_are_incomplete(self):
+        for total in (None, 10):
+            with self.subTest(total=total):
+                self.controller.state = replace(
+                    self.controller.state,
+                    busy=False,
+                    phase="failed",
+                    message="Finished with failures: 0 completed; 1 failed.",
+                    book_progress=(BookProgress("a", 1, total, "failed", "Synthetic failure"),),
+                )
+                self.window._poll()
+                self.assertIn("Finished with failures", self.window.progress_label.text())
+                self.assertNotIn("discovering", self.window.progress_label.text())
+                self.assertNotIn("remaining", self.window.progress_label.text())
+                self.assertFalse(self.window.cancel_button.isEnabled())
+                self.assertGreater(self.window.progress.maximum(), 0)
+                self.assertTrue(self.window.library.token.isEnabled())
+
+    def test_monochrome_stage_icons_follow_text_palette_for_dark_mode_contrast(self):
+        from PySide6.QtGui import QColor, QPalette
+        from PySide6.QtWidgets import QStyle
+
+        palette = self.window.palette()
+        palette.setColor(QPalette.ColorRole.Text, QColor(240, 240, 240))
+        self.window.setPalette(palette)
+        for icon in (QStyle.StandardPixmap.SP_ArrowDown, QStyle.StandardPixmap.SP_MediaPause):
+            image = self.window.library._stage_icon(icon).toImage()
+            colors = [image.pixelColor(x, y) for x in range(image.width()) for y in range(image.height())]
+            visible = [color for color in colors if color.alpha() > 128]
+            self.assertTrue(visible)
+            self.assertTrue(any(color.alpha() == 0 for color in colors))
+            self.assertTrue(all(abs(color.red() - 240) <= 2 for color in visible))
+
+    def test_steps_unknown_until_metadata_and_progress_column_widths_roundtrip(self):
+        from unittest.mock import Mock
+
+        self.controller.state = replace(
+            self.controller.state, busy=True, phase="backing up", book_progress=(BookProgress("a"),)
+        )
+        self.window._poll()
+        self.assertEqual(self.window.library._step_widgets["a"][1].text(), "0/?")
+        self.assertEqual(self.window.library._step_widgets["a"][0].maximum(), 1)
+        preferences = Mock()
+        preferences.restore = None
+        preferences.poll.return_value = ""
+        self.window.preferences = preferences
+        self.window.library.table.setColumnWidth(4, 260)
+        self.window._save_settings()
+        self.assertEqual(preferences.schedule.call_args.args[1][-1], 260)
+        self.assertEqual(len(preferences.schedule.call_args.args), 3)
+
+    def test_pending_close_waits_for_idle_and_clears_token(self):
+        self.window.library.token.setText("secret-to-clear")
+        self.controller.state = replace(self.controller.state, busy=True)
+        self.window.request_close(cancel=True)
+        self.window.close()
+        self.assertFalse(self.controller.closed)
+        self.assertTrue(self.window._pending_close)
+        self.controller.state = replace(self.controller.state, busy=False)
+        self.window._poll()
+        self.assertTrue(self.controller.closed)
+        self.assertEqual(self.window.library.token.text(), "")
+
+    def test_token_accepts_long_paste_without_showing_it_and_roots_are_synced(self):
+        self.window.library.token.setText("x" * 6000)
+        self.assertEqual(len(self.window.library.token.text()), 6000)
+        self.assertEqual(self.window.library.token.echoMode(), QLineEdit.EchoMode.Password)
+        self.window.library.root_edit.setText("/tmp/new-root")
+        self.assertEqual(self.controller.root, Path("/tmp/new-root"))
+
+    def test_dynamic_status_and_errors_are_plain_text(self):
+        self.assertEqual(self.window.status.textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(self.window.error_label.textFormat(), Qt.TextFormat.PlainText)
+
+    def test_authors_appear_below_titles_and_group_authors_are_distinct(self):
+        from soundbooth_backup.qt_progress import SUBTITLE_ROLE, TwoLineDelegate
+
+        self.controller.state = replace(
+            self.controller.state,
+            entries=(
+                LibraryEntry("a", "A", "Author 2", "Series", "Season 1"),
+                LibraryEntry("b", "B", "Author 1", "Series", "Season 1"),
+                LibraryEntry("c", "C", "Author 2", "Series", "Season 1"),
+            ),
+        )
+        self.window._poll()
+        group = self.window.library.table.topLevelItem(0)
+        self.assertEqual(group.data(0, SUBTITLE_ROLE), "Author 1, Author 2")
+        self.assertIn("Author 1, Author 2", group.data(0, Qt.ItemDataRole.AccessibleTextRole))
+        item = self.window.library._book_items["a"]
+        self.assertEqual(item.data(0, SUBTITLE_ROLE), "Author 2")
+        self.assertEqual(item.toolTip(0), "A\nAuthor 2")
+        self.assertEqual(item.data(0, Qt.ItemDataRole.AccessibleTextRole), "A, Author 2")
+        self.assertIsInstance(self.window.library.table.itemDelegateForColumn(0), TwoLineDelegate)
+        self.assertNotIn("Author", [self.window.library.table.headerItem().text(i) for i in range(5)])
+
+    def test_progress_counter_and_bar_are_below_status(self):
+        self.controller.state = replace(
+            self.controller.state,
+            busy=True,
+            phase="backing up",
+            book_progress=(BookProgress("a", 3, 8, "running", "Downloading audio", ("download",)),),
+        )
+        self.window.show()
+        self.window._poll()
+        self.app.processEvents()
+        pane = self.window.library
+        bar, counter = pane._step_widgets["a"]
+        _, status = pane._step_indicators["a"]
+        cell = pane.table.itemWidget(pane._book_items["a"], 4)
+        self.assertGreater(
+            counter.mapTo(cell, counter.rect().topLeft()).y(),
+            status.mapTo(cell, status.rect().bottomLeft()).y(),
+        )
+        self.assertGreater(
+            bar.mapTo(cell, bar.rect().center()).x(), counter.mapTo(cell, counter.rect().center()).x()
+        )
+
+    def test_episode_column_and_group_ranges(self):
+        ordinals = ["10", "3", "1", "2", "4", "5", "6", "7", "8", "", "3", "Bonus"]
+        self.controller.state = replace(
+            self.controller.state,
+            entries=tuple(
+                LibraryEntry(str(i), f"Book {i}", series="Series", season="Season 1", ordinal=value)
+                for i, value in enumerate(ordinals)
+            ),
+        )
+        self.window._poll()
+        tree = self.window.library.table
+        from soundbooth_backup.qt_progress import SUBTITLE_ROLE, TwoLineDelegate
+
+        self.assertEqual(
+            [tree.headerItem().text(i) for i in range(5)],
+            ["Title", "Series", "Duration", "File Size", "Backup Progress"],
+        )
+        self.assertIsInstance(tree.itemDelegateForColumn(1), TwoLineDelegate)
+        group = tree.topLevelItem(0)
+        self.assertEqual(group.data(1, SUBTITLE_ROLE), "Season 1, Episodes 1-8, 10, Bonus")
+        self.assertEqual(group.toolTip(1), "Series\nSeason 1, Episodes 1-8, 10, Bonus")
+        self.assertEqual(
+            [group.child(i).data(1, SUBTITLE_ROLE) for i in range(group.childCount())],
+            [
+                f"Season 1, Episode {v}" if v else "Season 1"
+                for v in ["1", "2", "3", "3", "4", "5", "6", "7", "8", "10", "Bonus", ""]
+            ],
+        )
+        for i, value in enumerate(ordinals):
+            expected = f"Season 1, Episode {value}" if value else "Season 1"
+            item = self.window.library._book_items[str(i)]
+            self.assertEqual(item.data(1, SUBTITLE_ROLE), expected)
+            self.assertEqual(item.data(1, Qt.ItemDataRole.AccessibleTextRole), f"Series, {expected}")
+
+    def test_library_prefetch_starts_without_highlighting_any_row(self):
+        self.assertIsNone(self.window.library._highlighted_id())
+        self.window.library.token.setText(token_fixture())
+        self.window._poll()
+        self.assertEqual(self.controller.prefetches[-1][0], token_fixture())
+        self.assertFalse(any(call[0] == "details" for call in self.controller.calls))
+
+    def test_duration_and_size_update_without_highlighting_books(self):
+        entries = self.controller.state.entries
+        self.controller.state = replace(
+            self.controller.state,
+            durations=(("a", 3661),),
+            local_backups=(LocalBackup(entries[0], size_bytes=10485760),),
+        )
+        self.window._poll()
+        tree = self.window.library.table
+        self.assertEqual(tree.header().visualIndex(2), tree.header().visualIndex(1) + 1)
+        self.assertEqual(tree.header().visualIndex(3), tree.header().visualIndex(2) + 1)
+        self.assertEqual(self.window.library._book_items["a"].text(2), "1:01:01")
+        self.assertEqual(self.window.library._book_items["a"].text(3), "10.0 MiB")
+        self.assertEqual(self.window.library._book_items["b"].text(2), "")
+        group = tree.topLevelItem(0)
+        self.assertEqual(group.text(2), "≥ 1:01:01")
+        self.assertEqual(group.text(3), "10.0 MiB")
+        self.controller.state = replace(self.controller.state, durations=(("a", 3661), ("b", 59)))
+        self.window._poll()
+        self.assertEqual(group.text(2), "1:02:00")
+        self.assertEqual(self.window.library._book_items["b"].text(2), "0:00:59")
+        self.assertIsNone(self.window.library._highlighted_id())
+
+    def test_delete_uses_checked_books_and_clear_cache_needs_no_cookie(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        self.controller.state = replace(
+            self.controller.state,
+            local_backups=(
+                LocalBackup(
+                    self.controller.state.entries[0], audiobook=Path("/saved/Alpha.m4b"), status="downloaded"
+                ),
+            ),
+        )
+        self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.window._poll()
+        self.assertTrue(self.window.library.delete_button.isEnabled())
+        with patch(
+            "soundbooth_backup.gui_library.QMessageBox.question", return_value=QMessageBox.StandardButton.No
+        ):
+            self.window.library.delete_button.click()
+        self.assertFalse(any(call[0] == "delete" for call in self.controller.calls))
+        with patch(
+            "soundbooth_backup.gui_library.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            self.window.library.delete_button.click()
+        self.assertEqual(self.controller.calls[-1][0], "delete")
+        self.assertEqual(self.controller.calls[-1][1][0], ["a"])
+        self.window.library.clear_cache_button.click()
+        self.assertEqual(self.controller.calls[-1][0], "clear cache")
+        self.controller.state = replace(self.controller.state, busy=True)
+        self.window._poll()
+        self.assertFalse(self.window.library.delete_button.isEnabled())
+        self.assertFalse(self.window.library.clear_cache_button.isEnabled())
+
+    def test_backup_and_delete_enable_and_target_only_applicable_checked_books(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        pane = self.window.library
+        self.controller.state = replace(
+            self.controller.state,
+            local_backups=(
+                LocalBackup(
+                    self.controller.state.entries[0], audiobook=Path("/saved/Alpha.m4b"), status="downloaded"
+                ),
+            ),
+        )
+        pane.token.setText(token_fixture())
+        for checked, backup_enabled, delete_enabled in (
+            ((), False, False),
+            (("a",), False, True),
+            (("b",), True, False),
+            (("a", "b"), True, True),
+        ):
+            with self.subTest(checked=checked):
+                pane._clear_selection()
+                for book_id in checked:
+                    pane._book_items[book_id].setCheckState(0, Qt.CheckState.Checked)
+                self.assertEqual(pane.backup_action.isEnabled(), backup_enabled)
+                self.assertEqual(pane.delete_button.isEnabled(), delete_enabled)
+                self.window._poll()
+                self.assertEqual(pane.backup_action.isEnabled(), backup_enabled)
+                self.assertEqual(pane.delete_button.isEnabled(), delete_enabled)
+        pane.search.setText("Alpha")
+        pane._backup()
+        self.assertEqual(self.controller.calls[-1][0], "backup")
+        self.assertEqual(self.controller.calls[-1][1][1], ["b"])
+        with patch(
+            "soundbooth_backup.gui_library.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes
+        ) as dialog:
+            pane._delete_selected()
+        self.assertEqual(self.controller.calls[-1][0], "delete")
+        self.assertEqual(self.controller.calls[-1][1][0], ["a"])
+        self.assertIn("Alpha", dialog.call_args.args[2])
+        self.assertNotIn("Beta", dialog.call_args.args[2])
+        pane.token.clear()
+        self.assertFalse(pane.backup_action.isEnabled())
+        self.assertTrue(pane.delete_button.isEnabled())
+        pane.token.setText(token_fixture())
+        self.controller.state = replace(
+            self.controller.state,
+            local_backups=(
+                *self.controller.state.local_backups,
+                LocalBackup(
+                    self.controller.state.entries[1], audiobook=Path("/saved/Beta.m4b"), status="reused"
+                ),
+            ),
+        )
+        self.window._poll()
+        self.assertFalse(pane.backup_action.isEnabled())
+        self.assertTrue(pane.delete_button.isEnabled())
+
+    def test_unexpected_ui_errors_are_diagnosed_without_showing_their_payload(self):
+        from contextlib import redirect_stderr
+        import io
+
+        diagnostic = io.StringIO()
+        with redirect_stderr(diagnostic):
+            try:
+                raise RuntimeError("private-session-cookie")
+            except RuntimeError as error:
+                self.window._show_error(error)
+        self.assertIn("RuntimeError", self.window.error_label.text())
+        self.assertIn("test_unexpected_ui_errors", diagnostic.getvalue())
+        self.assertNotIn("private-session-cookie", diagnostic.getvalue() + self.window.error_label.text())
+
+    def test_layout_gives_fields_and_library_space(self):
+        self.window.show()
+        self.app.processEvents()
+        self.assertGreater(self.window.library.token.width(), 600)
+        self.assertGreater(self.window.library.root_edit.width(), 550)
+        self.assertGreater(self.window.library.table.height(), 300)
+        self.assertTrue(self.window.library.table.rootIsDecorated())
+        self.assertFalse(self.window.library.options_body.isVisible())
+
+    def test_sidebar_follows_highlight_and_fetches_once_without_changing_backup_checks(self):
+        self.window.library.token.setText(token_fixture())
+        self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
+        self.window._poll()
+        self.assertEqual(self.controller.calls[-1][0], "details")
+        self.assertEqual(self.controller.calls[-1][1][1], "a")
+        self.assertEqual(self.window.library.selection_count.text(), "0 checked")
+        count = len(self.controller.calls)
+        self.window._poll()
+        self.assertEqual(len(self.controller.calls), count)
+        book = Book(
+            "a",
+            "Alpha complete",
+            (Chapter("chapter", "Opening", 75),),
+            author="Author",
+            series="Series",
+            contributors=("Narrator",),
+            description="A full description <plain text>",
+        )
+        self.controller.state = replace(self.controller.state, detail_id="a", detail_book=book)
+        self.window._poll()
+        for expected in ("Alpha complete", "Narrator", "Opening", "0:01:15", "<plain text>"):
+            self.assertIn(expected, self.window.library.detail_text.toPlainText())
+        self.window.library.table.setCurrentItem(self.window.library._book_items["b"])
+        self.window._poll()
+        self.assertEqual(self.controller.calls[-1][1][1], "b")
+        self.assertNotIn("Opening", self.window.library.detail_text.toPlainText())
+
+    def test_sidebar_decodes_cover_and_handles_invalid_images(self):
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QImage
+
+        self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
+        book = Book("a", "Alpha", (Chapter("chapter", "Opening", 75),))
+        image = QImage(40, 40, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.blue)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        self.controller.state = replace(
+            self.controller.state, detail_id="a", detail_book=book, detail_cover=bytes(buffer.data())
+        )
+        self.window._poll()
+        self.assertFalse(self.window.library.cover.pixmap().isNull())
+        self.controller.state = replace(self.controller.state, detail_cover=b"invalid")
+        self.window._poll()
+        self.assertIn("invalid", self.window.library.cover.text())
+
+    def test_token_validation_updates_immediately_and_poll_cannot_reenable_invalid_input(self):
+        self.assertFalse(self.window.library.load_button.isEnabled())
+        self.window.library.token.setText("https://soundbooth.app/player/library")
+        self.assertIn("website address", self.window.library.token_status.toolTip())
+        self.assertEqual(self.window.library.token_status.text(), "✕")
+        self.assertEqual(
+            self.window.library.token_status.accessibleDescription(),
+            self.window.library.token_status.toolTip(),
+        )
+        self.window.library._load_library()
+        self.assertEqual(self.controller.calls, [])
+        token = token_fixture()
+        self.window.library.token.setText(token)
+        self.assertTrue(self.window.library.load_button.isEnabled())
+        self.assertIn("Refresh Library to check access", self.window.library.token_status.toolTip())
+        self.assertEqual(self.window.library.token_status.text(), "✓")
+        self.assertEqual(self.window.library.token_status.accessibleName(), "Session cookie format valid")
+        self.window.library._load_library()
+        self.assertEqual(self.controller.calls[-1][1][0], token)
+        self.window.library.token.setText("truncated")
+        self.window._poll()
+        self.assertFalse(self.window.library.load_button.isEnabled())
+        self.assertFalse(self.window.library.backup_action.isEnabled())
+        self.assertNotIn(token, self.window.library.token_status.toolTip())
+        self.assertEqual(self.window.library.token_status.text(), "✕")
+        self.window.library.token.clear()
+        self.assertIn("Paste your session cookie", self.window.library.token_status.toolTip())
+        self.window.show()
+        self.app.processEvents()
+        icon = self.window.library.token_status.mapTo(
+            self.window, self.window.library.token_status.rect().center()
+        )
+        field = self.window.library.token.mapTo(self.window, self.window.library.token.rect().center())
+        self.assertLess(icon.x(), field.x())
+        self.assertLess(abs(icon.y() - field.y()), 3)
+
+    def test_application_launch_and_external_stop_exit_cleanly(self):
+        import threading
+        from soundbooth_backup.gui import launch
+
+        stop = threading.Event()
+        stop.set()
+        with patch("soundbooth_backup.gui.create_preferences", return_value=None):
+            self.assertEqual(launch(Path("/tmp/unused-gui-root"), external_cancel=stop), 0)
+
+    def test_load_button_beside_cookie_and_every_column_can_resize(self):
+        self.window.show()
+        self.app.processEvents()
+        token = self.window.library.token.mapTo(self.window, self.window.library.token.rect().center())
+        button = self.window.library.load_button.mapTo(
+            self.window, self.window.library.load_button.rect().center()
+        )
+        self.assertLess(abs(token.y() - button.y()), 10)
+        self.assertGreater(button.x(), token.x())
+        self.assertEqual(self.window.library.load_button.text(), "Refresh Library")
+        header = self.window.library.table.header()
+        for col in range(self.window.library.table.columnCount()):
+            self.assertEqual(header.sectionResizeMode(col), header.ResizeMode.Interactive)
+            self.window.library.table.setColumnWidth(col, 110 + col * 10)
+            self.assertEqual(self.window.library.table.columnWidth(col), 110 + col * 10)
+
+    def test_settings_restore_and_close_preserve_folder_cookie_and_column_widths(self):
+        from unittest.mock import Mock
+        from soundbooth_backup.preferences import PreferencesStore, PreferencesSession
+
+        with tempfile.TemporaryDirectory() as folder:
+            credentials = Mock()
+            credentials.load.return_value = token_fixture()
+            store = PreferencesStore(Path(folder), credentials)
+            store.save("/saved/downloads", [40, 420, 200, 100, 160], None)
+            session = PreferencesSession(store)
+            session.restore.result()
+            self.window.preferences = session
+            self.window._poll_settings()
+            self.assertEqual(self.window.library.root_edit.text(), "/saved/downloads")
+            self.assertEqual(self.window.library.token.text(), token_fixture())
+            self.assertEqual(self.window.library.table.columnWidth(0), 40)
+            self.window.library.root_edit.setText("/changed/downloads")
+            self.window.close()
+            self.assertEqual(self.window.library.token.text(), "")
+            self.assertEqual(store.load()[0]["download_root"], "/changed/downloads")
+            credentials.save.assert_not_called()  # Clearing the widget on exit does not delete the saved cookie.
+
+    def test_slow_restore_does_not_replace_user_edits(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+
+        preferences = Mock()
+        preferences.restore = Future()
+        preferences.poll.return_value = ""
+        self.window.preferences = preferences
+        self.window.library.root_edit.setText("/typed/downloads")
+        self.window.library.root_edit.textEdited.emit("/typed/downloads")
+        self.window.library.token.setText("user-edit")
+        self.window.library.token.textEdited.emit("user-edit")
+        preferences.restore.set_result(({"download_root": "/saved/downloads"}, token_fixture(), ""))
+        self.window._poll_settings()
+        self.assertEqual(self.window.library.root_edit.text(), "/typed/downloads")
+        self.assertEqual(self.window.library.token.text(), "user-edit")
+
+    def test_season_progress_rolls_up_hidden_books_and_failure_has_priority(self):
+        rows = (
+            BookProgress("a", 8, 8, "published", "Backup complete"),
+            BookProgress("b", 3, 10, "running", "build", ("build",)),
+        )
+        self.controller.state = replace(
+            self.controller.state, busy=True, phase="backing up", book_progress=rows
+        )
+        self.window._poll()
+        widgets, indicators = self.window.library._group_progress_widgets[("Series", "Season 1")]
+        self.assertEqual((widgets[0].value(), widgets[0].maximum(), widgets[1].text()), (11, 18, "11/18"))
+        self.assertEqual(indicators[1].text(), "Encoding")
+        self.window.library.table.topLevelItem(0).setExpanded(False)
+        self.window.library.search.setText("Alpha")
+        self.controller.state = replace(
+            self.controller.state,
+            book_progress=(
+                BookProgress("a", 8, 8, "running", "validate", ("validate",)),
+                BookProgress("b", 3, 10, "failed", "Synthetic unavailable chapter"),
+            ),
+        )
+        self.window._poll()
+        self.assertEqual(indicators[1].text(), "Failed")
+        self.assertTrue(indicators[1].toolTip().startswith("Beta: Synthetic unavailable chapter"))
+        self.assertIn("Alpha: validate", indicators[1].toolTip())
+        self.assertEqual(widgets[0].value(), 11)
+        self.assertEqual(self.window.progress.value(), 11)
+
+    def test_group_rollup_terminal_and_unknown_totals(self):
+        from soundbooth_backup.qt_progress import group_progress, progress_indicator
+
+        self.assertIsNone(group_progress([]))
+        rows = [("Alpha", BookProgress("a", 8, 8, "published", "Completed")), ("Beta", BookProgress("b"))]
+        summary = group_progress(rows)
+        self.assertIsNone(summary.total_steps)
+        self.assertEqual(summary.completed_steps, 8)
+        done = group_progress(
+            [(title, BookProgress(row.book_id, 8, 8, "published", "Completed")) for title, row in rows]
+        )
+        self.assertEqual(
+            (done.completed_steps, done.total_steps, progress_indicator(done)[1]), (16, 16, "Completed")
+        )
+        reused = group_progress(
+            [
+                (title, BookProgress(row.book_id, 8, 8, "reused", "Reused verified backup"))
+                for title, row in rows
+            ]
+        )
+        self.assertEqual(
+            (reused.completed_steps, reused.total_steps, progress_indicator(reused)[1]), (16, 16, "Reused")
+        )
+        mixed = group_progress(
+            [("Alpha", BookProgress("a", 8, 8, "reused")), ("Beta", BookProgress("b", 8, 8, "published"))]
+        )
+        self.assertEqual(progress_indicator(mixed)[1], "Completed")
+        failed = group_progress(
+            [("Alpha", BookProgress("a", 8, 8, "reused")), ("Beta", BookProgress("b", 3, 8, "failed"))]
+        )
+        self.assertEqual(progress_indicator(failed)[1], "Failed")
+
+    def test_replacement_menu_is_available_when_primary_backup_is_disabled(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        pane = self.window.library
+        pane.token.setText(token_fixture())
+        self.controller.state = replace(
+            self.controller.state,
+            local_backups=(
+                LocalBackup(
+                    self.controller.state.entries[0],
+                    manifest=Path("/saved/a/manifest.json"),
+                    audiobook=Path("/saved/a.m4b"),
+                    status="downloaded",
+                ),
+            ),
+        )
+        pane._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.window._poll()
+        self.assertFalse(pane.backup_action.isEnabled())
+        self.assertTrue(pane.backup_button.isEnabled())
+        self.assertTrue(pane.replace_action.isEnabled())
+        self.assertEqual(pane.replace_action.text(), "Replace Backups 🗑️")
+        for removed in ("refresh", "bitrate", "continue_button"):
+            self.assertFalse(hasattr(pane, removed))
+        with patch(
+            "soundbooth_backup.gui_library.QMessageBox.question", return_value=QMessageBox.StandardButton.No
+        ):
+            pane.replace_action.trigger()
+        self.assertFalse(any(call[0] == "backup" for call in self.controller.calls))
+        pane.backup_button.click()
+        self.assertFalse(any(call[0] == "backup" for call in self.controller.calls))
+        pane.no_cover.setChecked(True)
+        with patch(
+            "soundbooth_backup.gui_library.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes
+        ) as question:
+            pane.replace_action.trigger()
+        self.assertIn("Alpha", question.call_args.args[2])
+        self.assertNotIn("Beta", question.call_args.args[2])
+        name, args = self.controller.calls[-1]
+        self.assertEqual((name, args[1]), ("backup", ["a"]))
+        self.assertTrue(args[3].replace_backups)
+        self.assertTrue(args[3].no_cover)
+        self.assertFalse(pane.no_cover.isChecked())
+        for choice in ("replace_backups", "no_cover", "refresh_sources"):
+            self.assertNotIn(choice, args[3].to_dict())
+        self.controller.state = replace(self.controller.state, busy=True)
+        self.window._poll()
+        self.assertFalse(pane.replace_action.isEnabled())
+        self.assertFalse(pane.replace_action.isEnabled())
+
+    def test_verify_requires_download_and_unified_backup_can_resume_offline(self):
+        pane = self.window.library
+        self.controller.state = replace(
+            self.controller.state,
+            local_backups=(
+                LocalBackup(
+                    self.controller.state.entries[0],
+                    manifest=Path("/saved/a/manifest.json"),
+                    run_id="offline",
+                    offline=True,
+                ),
+            ),
+        )
+        pane._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.window._poll()
+        self.assertFalse(pane.verify_button.isEnabled())
+        self.assertTrue(pane.backup_action.isEnabled())
+        self.assertFalse(pane.replace_action.isEnabled())
+        pane.backup_button.click()
+        self.assertEqual(self.controller.calls[-1][0], "backup")
+        self.assertEqual(self.controller.calls[-1][1][0:2], ("", ["a"]))
+
+    def test_native_split_button_routes_primary_and_menu_clicks(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QToolButton, QStyleOptionToolButton, QStyle
+
+        pane = self.window.library
+        pane.token.setText(token_fixture())
+        pane._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
+        self.window.show()
+        self.app.processEvents()
+        self.assertIsInstance(pane.backup_button, QToolButton)
+        self.assertEqual(pane.backup_button.popupMode(), QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.assertIs(pane.backup_button.defaultAction(), pane.backup_action)
+        self.assertFalse(hasattr(pane, "backup_arrow"))
+        self.assertFalse(hasattr(pane, "backup_split"))
+        pane.backup_button.click()
+        self.assertEqual(self.controller.calls[-1][0], "backup")
+        self.assertEqual(self.controller.calls[-1][1][1], ["b"])
+        before = sum(call[0] == "backup" for call in self.controller.calls)
+        shown = []
+        menu = pane.backup_button.menu()
+        menu.aboutToShow.connect(lambda: shown.append(True))
+        option = QStyleOptionToolButton()
+        pane.backup_button.initStyleOption(option)
+        arrow = pane.backup_button.style().subControlRect(
+            QStyle.ComplexControl.CC_ToolButton,
+            option,
+            QStyle.SubControl.SC_ToolButtonMenu,
+            pane.backup_button,
+        )
+        self.assertFalse(arrow.isEmpty())
+        QTimer.singleShot(0, menu.close)
+        QTest.mouseClick(
+            pane.backup_button, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, arrow.center()
+        )
+        self.assertEqual(shown, [True])
+        self.assertEqual(sum(call[0] == "backup" for call in self.controller.calls), before)
+
+    def test_groups_sort_by_show_and_season_but_keep_book_and_catalog_order(self):
+        entries = (
+            LibraryEntry("b", "Beta", series="beta show", season="Season 1"),
+            LibraryEntry("z", "Z comes first", series="Alpha show", season="Season 2"),
+            LibraryEntry("a1", "One", series="Alpha show", season="Season 1"),
+            LibraryEntry("a10", "Ten", series="Alpha show", season="Season 10"),
+            LibraryEntry("a", "A comes second", series="Alpha show", season="Season 2"),
+        )
+        self.controller.state = replace(self.controller.state, entries=entries)
+        self.window._poll()
+        tree = self.window.library.table
+        groups = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
+        self.assertEqual(
+            [(group.text(1), group.data(1, Qt.ItemDataRole.UserRole + 1)) for group in groups],
+            [
+                ("Alpha show", "Season 1"),
+                ("Alpha show", "Season 10"),
+                ("Alpha show", "Season 2"),
+                ("beta show", "Season 1"),
+            ],
+        )
+        self.assertEqual(
+            [groups[2].child(i).text(0) for i in range(groups[2].childCount())],
+            ["Z comes first", "A comes second"],
+        )
+        self.assertEqual(self.controller.state.entries, entries)
+
+    def test_group_download_status_precedes_verification_but_failure_still_wins(self):
+        from soundbooth_backup.qt_progress import group_progress, progress_indicator
+
+        rows = [
+            ("First", BookProgress("a", 2, 8, "running", "verify", ("verify",))),
+            ("Second", BookProgress("b", 2, 8, "running", "download", ("download",))),
+        ]
+        self.assertEqual(progress_indicator(group_progress(rows))[1], "Downloading")
+        rows.append(("Third", BookProgress("c", 2, 8, "failed", "Unavailable")))
+        self.assertEqual(progress_indicator(group_progress(rows))[1], "Failed")

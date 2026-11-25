@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Local account data, library records, captures, and generated audiobooks.
+.soundbooth/
+library.json
+catalog.json
+catalog-*.json
+settings.json
+*.har
+*.m4b
+*.m4a
+*.mp3

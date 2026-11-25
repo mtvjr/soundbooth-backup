@@ -1,0 +1,324 @@
+"""Native PySide6 desktop view for Soundbooth Backup."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import (
+    Qt,
+    QTimer,
+    QCoreApplication,
+    QEvent,
+    QStandardPaths,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .session import validate_session_token
+from .preferences import PreferencesStore, PreferencesSession, default_download_root
+from .errors import BackupError
+from .diagnostics import unexpected_failure
+
+
+from .gui_library import LibraryPane
+
+
+class MainWindow(QMainWindow):
+    """Coordinate focused panes, global status, preferences, and safe shutdown."""
+
+    def __init__(self, controller, preferences=None, root_override=False):
+        super().__init__()
+        self.controller = controller
+        self.preferences = preferences
+        self._root_override = root_override
+        self._settings_closed = False
+        self._root_touched = False
+        self._token_touched = False
+        self._pending_close = False
+        self._last_logs = None
+        self._local_root = None
+        self._local_error = ""
+        self.setWindowTitle("Soundbooth Backup")
+        self.resize(1280, 900)
+        self._build()
+        self.settings_timer = QTimer(self)
+        self.settings_timer.setSingleShot(True)
+        self.settings_timer.setInterval(600)
+        self.settings_timer.timeout.connect(self._save_settings)
+        self.local_timer = QTimer(self)
+        self.local_timer.setSingleShot(True)
+        self.local_timer.setInterval(600)
+        self.local_timer.timeout.connect(self._load_local_library)
+        self.library.root_edit.textChanged.connect(lambda: self.local_timer.start())
+        self.library.root_edit.textEdited.connect(self._mark_root_edited)
+        self.library.token.textEdited.connect(self._mark_token_edited)
+        for edit in (self.library.token, self.library.root_edit):
+            edit.textChanged.connect(lambda: self.settings_timer.start())
+        self.library.table.header().sectionResized.connect(lambda: self.settings_timer.start())
+        self.timer = QTimer(self)
+        self.timer.setInterval(200)
+        self.timer.timeout.connect(self._poll)
+        self.timer.start()
+        self._poll()
+
+    def _build(self):
+        root = QWidget(self)
+        layout = QVBoxLayout(root)
+        self.library = LibraryPane(self.controller, self._show_error, self._start_action)
+        layout.addWidget(self.library, 1)
+        self.library.root_chosen.connect(self._mark_root_edited)
+        self.library.root_edit.textChanged.connect(lambda value: self.controller.change_root(Path(value)))
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(500)
+        self.log_view.setMaximumHeight(72)
+        self.log_view.setAccessibleName("Recent task log")
+        layout.addWidget(self.log_view)
+        footer = QHBoxLayout()
+        self.status = QLabel("Ready")
+        self.status.setAccessibleName("Task status")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        footer.addWidget(self.status, 1)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setMaximumWidth(150)
+        self.progress.setAccessibleName("Tasks completed")
+        self.progress_label = QLabel("Ready")
+        self.progress_label.setTextFormat(Qt.TextFormat.PlainText)
+        footer.addWidget(self.progress_label)
+        footer.addWidget(self.progress)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.controller.cancel)
+        footer.addWidget(self.cancel_button)
+        layout.addLayout(footer)
+        self.error_label = QLabel()
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.error_label.setStyleSheet("color:#a32626")
+        self.error_label.setWordWrap(True)
+        layout.addWidget(self.error_label)
+        self.setCentralWidget(root)
+
+    def _start_action(self):
+        self._local_error = ""
+
+    def _show_error(self, error):
+        if isinstance(error, (BackupError, ValueError, KeyError, OSError)):
+            self._local_error = str(error)
+        else:
+            self._local_error = unexpected_failure(error, "desktop action")
+        self.error_label.setText(self._local_error)
+        self.status.setText(self._local_error)
+        return self._local_error
+
+    def request_close(self, cancel=False):
+        """Close now when idle, or wait for cancelled work to stop."""
+        if self.controller.snapshot().busy:
+            if not cancel:
+                return
+            self._pending_close = True
+            self.controller.cancel()
+            return
+        self.close()
+
+    def _poll(self):
+        self._poll_settings()
+        if self._local_root is None:
+            self._load_local_library()
+        state = self.controller.snapshot()
+        if state.message or state.phase:
+            status = state.message or state.phase
+        else:
+            status = "Working…" if state.busy else "Ready"
+        if not state.busy and not state.error and not state.book_progress and state.preview_message:
+            status = state.preview_message
+        self.status.setText(status)
+        self.error_label.setText(state.error or self._local_error)
+        stopped = (
+            {"failed": "Finished with failures", "cancelled": "Cancelled"}.get(state.phase, "")
+            if not state.busy
+            else ""
+        )
+        if state.book_progress:
+            completed = sum(row.completed_steps for row in state.book_progress)
+            if all(row.total_steps is not None for row in state.book_progress):
+                total = sum(row.total_steps or 0 for row in state.book_progress)
+                self.progress.setRange(0, total)
+                self.progress.setValue(completed)
+                remaining = "unfinished" if stopped else "remaining"
+                label = f"Tasks completed {completed}/{total} · {total - completed} {remaining}"
+                if stopped:
+                    label += f" · {stopped}"
+                self.progress_label.setText(label)
+                self.progress.setAccessibleDescription(label)
+            else:
+                self.progress.setRange(0, 1)
+                self.progress.setValue(0)
+                self.progress_label.setText(
+                    f"Tasks completed {completed}/? · {stopped or 'discovering totals'}"
+                )
+                self.progress.setAccessibleDescription(
+                    stopped or "Total task count is unknown until metadata is loaded"
+                )
+        else:
+            self.progress.setRange(0, 0) if state.busy else self.progress.setRange(0, 1)
+            self.progress.setValue(0)
+            self.progress_label.setText(state.phase if state.busy else "Ready")
+        self.cancel_button.setEnabled(state.busy)
+        self.library.update_state(state, allow_details=not self._pending_close)
+        if state.logs != self._last_logs:
+            self._last_logs = state.logs
+            self.log_view.setPlainText("\n".join(state.logs[-500:]))
+            scrollbar = self.log_view.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+        if self._pending_close:
+            if state.busy:
+                return
+            self.timer.stop()
+            self._pending_close = False
+            self.close()
+
+    def closeEvent(self, event):
+        if self._pending_close:
+            event.ignore()
+            return
+        if self.controller.snapshot().busy:
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("Work is running")
+            dialog.setText("Choose whether to cancel the current task before closing.")
+            cancel_close = dialog.addButton("Cancel work and close", QMessageBox.ButtonRole.DestructiveRole)
+            dialog.addButton("Keep working", QMessageBox.ButtonRole.RejectRole)
+            dialog.exec()
+            if dialog.clickedButton() == cancel_close:
+                self.request_close(cancel=True)
+            event.ignore()
+            return
+        self.timer.stop()
+        self.local_timer.stop()
+        self._close_settings()
+        self.library.token.clear()
+        self.controller.close()
+        event.accept()
+
+    def _load_local_library(self):
+        if self.preferences is not None and self.preferences.restore is not None:
+            return
+        if self.controller.snapshot().busy:
+            self.local_timer.start()
+            return
+        try:
+            root = self.library.download_root()
+            if root != self._local_root:
+                self.controller.refresh_local(root)
+                self._local_root = root
+        except (BackupError, ValueError, OSError) as error:
+            self._show_error(error)
+
+    def _save_settings(self):
+        if self.preferences is None or self._settings_closed:
+            return
+        if self.preferences.restore is not None:
+            if not self.preferences.restore.done():
+                return
+            self._poll_settings()
+        text = self.library.token.text().strip()
+        try:
+            token = validate_session_token(text) if text else ""
+        except ValueError:
+            token = None  # An incomplete edit must not replace a previously saved session.
+        self.preferences.schedule(
+            self.library.root_edit.text(),
+            [self.library.table.columnWidth(i) for i in range(self.library.table.columnCount())],
+            token,
+        )
+
+    def _mark_root_edited(self, *_):
+        self._root_touched = True
+
+    def _mark_token_edited(self, *_):
+        self._token_touched = True
+
+    def _poll_settings(self):
+        if self.preferences is None or self._settings_closed:
+            return
+        future = self.preferences.restore
+        if future is not None and future.done():
+            settings, token, warning = future.result()
+            self.preferences.restore = None
+            root = settings.get("download_root")
+            if not self._root_override and not self._root_touched and isinstance(root, str) and root:
+                self.library.root_edit.setText(root)
+            if not self._token_touched and token:
+                self.library.token.setText(token)
+            widths = settings.get("column_widths")
+            if isinstance(widths, list) and len(widths) == 6:
+                widths = widths[:4] + widths[5:]
+            if isinstance(widths, list) and len(widths) == self.library.table.columnCount():
+                for i, width in enumerate(widths):
+                    if type(width) is int and 24 <= width <= 3000:
+                        self.library.table.setColumnWidth(i, width)
+            if warning:
+                self._local_error = warning
+        warning = self.preferences.poll()
+        if warning:
+            self._local_error = warning
+
+    def _close_settings(self):
+        if self.preferences is not None and not self._settings_closed:
+            self.settings_timer.stop()
+            if self.preferences.restore is not None:
+                self.preferences.restore.result()
+                self._poll_settings()
+            self._save_settings()
+            self.preferences.close()
+            self._settings_closed = True
+
+
+def create_preferences():
+    directory = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation))
+    return PreferencesSession(PreferencesStore(directory / "Soundbooth Backup"))
+
+
+def launch(
+    root: Path | None,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+    external_cancel: threading.Event | None = None,
+) -> int:
+    from .desktop import DesktopController
+
+    existing = QApplication.instance()
+    app = existing or QApplication([])
+    controller = DesktopController(root or default_download_root(), ffmpeg, ffprobe)
+    window = MainWindow(controller, create_preferences(), root_override=root is not None)
+    window.show()
+    if external_cancel is not None:
+        poll = QTimer(window)
+        poll.setInterval(100)
+        poll.timeout.connect(lambda: window.request_close(cancel=True) if external_cancel.is_set() else None)
+        poll.start()
+    try:
+        return app.exec()
+    finally:
+        # Native application Quit may bypass a window close event.
+        controller.shutdown()
+        window._close_settings()
+        window.library.token.clear()
+        window.timer.stop()
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        if existing is None:
+            app.shutdown()

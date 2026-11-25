@@ -1,0 +1,130 @@
+"""Automatic persistent previews and priority at complete-transfer boundaries."""
+
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from soundbooth_backup.desktop import DesktopController
+from soundbooth_backup.models import Book, Chapter, LibraryEntry
+from soundbooth_backup.network import NetworkClient, NetworkSettings
+from soundbooth_backup.previews import Preview, PreviewCache
+from soundbooth_backup.provider import RemoteBook
+from soundbooth_backup.transfers import TransferQueue
+from tests.test_network import Clock
+
+
+class PreviewTests(unittest.TestCase):
+    def test_automatic_scan_prioritizes_selected_book_over_waiting_backup_without_interrupting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = DesktopController(Path(directory))
+            entries = tuple(LibraryEntry(key, key.upper()) for key in ("a", "b", "c"))
+            controller._entries = entries
+            import hashlib
+
+            controller._catalog_session = hashlib.sha256(b"secret").hexdigest()
+            started, release, backup_waiting = threading.Event(), threading.Event(), threading.Event()
+            order = []
+
+            def book(book_id, entry=None):
+                order.append(book_id)
+                if book_id == "a":
+                    started.set()
+                    if not release.wait(3):
+                        raise AssertionError("Current metadata task was not released")
+                return RemoteBook(Book(book_id, entry.title, (Chapter("c", "Scene", 1),)), {}, None)
+
+            def backup():
+                def priority():
+                    backup_waiting.set()
+                    return 10
+
+                with controller._transfers.slot(priority, threading.Event()):
+                    order.append("backup")
+
+            thread = threading.Thread(target=backup)
+            try:
+                with (
+                    patch("soundbooth_backup.desktop.NetworkClient"),
+                    patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
+                ):
+                    provider.return_value.book.side_effect = book
+                    controller.prefetch_library("secret")
+                    self.assertTrue(started.wait(3))
+                    self.assertFalse(controller.snapshot().busy)
+                    thread.start()
+                    self.assertTrue(backup_waiting.wait(3))
+                    controller.prioritize_details("c")
+                    self.assertEqual(order, ["a"])
+                    release.set()
+                    controller._preview_future.result(timeout=5)
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(order, ["a", "c", "backup", "b"])
+                self.assertEqual(controller.snapshot().detail_book.id, "c")
+                self.assertEqual(controller.snapshot().detail_id, "c")
+                fresh = DesktopController(Path(directory))
+                fresh._entries = entries
+                try:
+                    with patch(
+                        "soundbooth_backup.desktop.NetworkClient", side_effect=AssertionError("No network")
+                    ):
+                        fresh.prefetch_library()
+                        fresh._preview_future.result(timeout=3)
+                    self.assertEqual(set(fresh._detail_cache), {"a", "b", "c"})
+                finally:
+                    fresh.shutdown()
+            finally:
+                release.set()
+                controller.shutdown()
+                if thread.ident:
+                    thread.join(3)
+
+    def test_cover_and_metadata_persist_and_detect_missing_artwork(self):
+        with tempfile.TemporaryDirectory() as directory:
+            entry = LibraryEntry("book", "Title")
+            preview = Preview(Book("book", "Title", (Chapter("c", "Scene", 1),)), b"cover-bytes")
+            cache = PreviewCache(Path(directory))
+            cache.save(entry, preview)
+            self.assertEqual(PreviewCache(Path(directory)).read(entry), preview)
+            (cache.root / "previews/book/cover").unlink()
+            partial = cache.read(entry)
+            self.assertEqual(partial.book, preview.book)
+            self.assertTrue(partial.cover_pending)
+
+    def test_shared_clients_keep_request_spacing_across_priority_handoffs(self):
+        queue, clock, starts = TransferQueue(), Clock(), []
+
+        def handler(request):
+            starts.append(clock.now)
+            return httpx.Response(200, content=b"ok")
+
+        for _ in range(2):
+            with NetworkClient(
+                "secret",
+                NetworkSettings(interval=2, mib_per_second=0),
+                coordinator=queue,
+                transport=httpx.MockTransport(handler),
+                clock=clock,
+            ) as client:
+                self.assertEqual(client.bytes("https://soundbooth.app/test"), b"ok")
+        self.assertEqual(starts, [0, 2])
+
+    def test_queue_allows_nested_source_refresh_requests(self):
+        queue = TransferQueue()
+        with queue.slot(0, threading.Event()):
+            with queue.slot(10, threading.Event()):
+                self.assertEqual(queue._owner, threading.get_ident())
+
+    def test_new_generation_invalidates_preview_without_discarding_saved_cover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            entry = LibraryEntry("book", "Title")
+            preview = Preview(Book("book", "Title", (Chapter("c", "Scene", 1),)), b"important-cover")
+            cache = PreviewCache(Path(directory))
+            cache.save(entry, preview, generation=Path("/old/manifest.json"))
+            self.assertEqual(cache.read(entry, generation=Path("/old/manifest.json")), preview)
+            self.assertIsNone(cache.read(entry, generation=Path("/new/manifest.json")))
+            self.assertEqual(cache.read(entry).cover, b"important-cover")

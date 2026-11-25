@@ -1,0 +1,66 @@
+"""Credential-free, persistent metadata and artwork for every library purchase."""
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+
+from .filesystem import safe_path, write_bytes, write_json
+from .layout import BackupLayout
+from .models import Book, LibraryEntry
+
+MAX_COVER_BYTES = 8 * 1024**2
+
+
+@dataclass(frozen=True)
+class Preview:
+    book: Book
+    cover: bytes = b""
+    cover_pending: bool = False
+
+
+class PreviewCache:
+    def __init__(self, root: Path):
+        self.root = BackupLayout(root).storage_root
+
+    def read(self, entry: LibraryEntry, *, generation: Path | None = None) -> Preview | None:
+        metadata = safe_path(self.root, f"previews/{entry.id}/metadata.json")
+        try:
+            value = json.loads(metadata.read_text())
+            if value["entry"] != entry.to_dict():
+                return None
+            if generation is not None and value.get("generation") != str(generation):
+                return None
+            book = Book.from_dict(value["book"])
+            if book.id != entry.id:
+                return None
+            cover = b""
+            if value["cover_sha256"]:
+                path = safe_path(self.root, f"previews/{entry.id}/cover")
+                try:
+                    if path.stat().st_size > MAX_COVER_BYTES:
+                        return Preview(book, cover_pending=True)
+                    cover = path.read_bytes()
+                except FileNotFoundError:
+                    return Preview(book, cover_pending=True)
+                if hashlib.sha256(cover).hexdigest() != value["cover_sha256"]:
+                    return Preview(book, cover_pending=True)
+            return Preview(book, cover, value.get("cover_pending", False))
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def save(self, entry: LibraryEntry, preview: Preview, *, generation: Path | None = None):
+        if len(preview.cover) > MAX_COVER_BYTES:
+            raise ValueError("Preview artwork exceeds the size limit")
+        if preview.cover:
+            write_bytes(safe_path(self.root, f"previews/{entry.id}/cover"), preview.cover)
+        write_json(
+            safe_path(self.root, f"previews/{entry.id}/metadata.json"),
+            {
+                "entry": entry.to_dict(),
+                "book": preview.book.to_dict(),
+                "cover_sha256": hashlib.sha256(preview.cover).hexdigest() if preview.cover else None,
+                "cover_pending": preview.cover_pending,
+                "generation": str(generation) if generation else None,
+            },
+        )
