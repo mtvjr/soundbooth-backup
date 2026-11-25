@@ -286,9 +286,9 @@ A counted optional CLEAR_CACHE job gates FETCH for each replacement (and for the
 
 Native control follow-up (2026-11-25): a single QToolButton/MenuButtonPopup and QAction replaces the two-widget assembly. Keep the default action disabled when ineligible while allowing the enabled replacement menu. Downloads have display priority over chapter/cover verification; worker scheduling is unchanged. Sort only displayed groups by show/season, preserving book and catalog order.
 
-## UX clarity plan — draft (2026-11-25)
+## UX clarity plan — implemented (2026-11-25)
 
-Planning only. Hold implementation until this plan is complete and the user authorizes proceeding. The decisions below describe future changes; they do not imply that the current UI has been updated.
+The user authorized implementation after the baseline commit. The UX changes below are implemented as uncommitted working-tree changes. The standing instruction in AGENTS.md requires explicit user authorization before any Git commit.
 
 ### Agreed terminology
 
@@ -304,7 +304,7 @@ This supersedes the review's suggestion to prefer Download throughout the UI. Co
 
 ### Other UX recommendations
 
-Include the following proposals in the plan for review. Their inclusion does not authorize implementation; the planning hold above still applies.
+The user authorized the following UX changes as part of implementing this plan.
 
 | Priority | Proposed change | Intended behavior |
 | --- | --- | --- |
@@ -316,10 +316,24 @@ Include the following proposals in the plan for review. Their inclusion does not
 | Medium | Reduce competing text emphasis. | Keep book titles prominent, use regular weight for repeated series names, and retain secondary styling for authors and season/episode details. Use Qt fonts and palette colors; preserve readable selection contrast and accessible text. |
 | Low | Simplify the overall task counter. | Show **3 of 8 tasks** beside the existing overall bar instead of repeating completed and remaining counts. Preserve the current task-count meaning, error/cancellation states, and detailed progress tooltips. |
 
-### Completion criteria before implementation
+### Scope and validation criteria
 
 - Review the proposed changes and settle any requested adjustments with the user.
 - Keep the existing two-line rows, separate progress column, metadata scanning, and backup behavior. This phase concerns presentation and wording, not storage or scheduling changes.
 - Use standard Qt controls, layouts, delegates, and accessibility roles. Do not introduce another custom-painted control workaround.
-- During later implementation, verify idle, active, mixed-selection, missing-metadata, and failure states, plus resizing and keyboard interaction. Ensure hidden/filtered selected books remain valid action targets.
+- Verify idle, active, mixed-selection, missing-metadata, and failure states, plus resizing and keyboard interaction. Ensure hidden/filtered selected books remain valid action targets.
 - Preserve a Git baseline before implementation. Track source, tests, dependency definitions/lockfile, and sanitized documentation only; exclude account data and all real library metadata, including real book names, authors, and IDs. Use clearly synthetic examples and fixtures.
+
+Implementation validation: idle, active/failure, expanded, and resized synthetic previews were inspected. Native checkbox/keyboard behavior, action scope, unavailable metrics, sidebar details, Activity disclosure, and task-counter regressions pass. See VALIDATION.md for check results. Changes remain uncommitted under the standing AGENTS.md instruction.
+
+### Metadata inspector follow-up (2026-11-25)
+
+The user requested a Finder-style inspector in place of the formatted text editors. This supersedes the expandable-details presentation above: use standard selectable Qt labels and label/value grids for Information, Description, Chapters, and Identifiers, in one scroll area. Remove the Details toggle and keep Open audiobook fixed outside the scrolling area. Preserve full metadata, plain-text rendering, keyboard copying, and cover decoding. No commits are authorized.
+
+### Modeless utility windows (2026-11-25)
+
+Replaced the inline settings and Activity disclosures with separate owned, modeless Qt windows. Their launch buttons are grouped at the left of the bottom global status row, distinct from the selected-book actions above. Reopening raises the same window. Settings has Apply/Cancel with draft edits separated from applied values, and is read-only during foreground work. Activity keeps the existing bounded, copyable log. Normal window geometry is stored in the existing app-data preferences; no backup choices or credentials are added to those geometry records. Closing either window leaves work running; closing the application closes both. Changes remain uncommitted.
+
+### Second UX review implementation (2026-11-25)
+
+Implemented reading-stable Activity updates, folder commit on editing completion or picker selection, filtered-selection counts, Apply dirty-state feedback, a conditional one-time cover-choice reminder, typed website-session rejection feedback, contextual empty-list pages, compact interactive column defaults, Download limit/Unlimited wording, action-specific destructive confirmations with Cancel as default, and left-aligned multiline chapter values. Filtering also clears the highlight when its row becomes hidden, keeping sidebar and highlight consistent. Existing Qt split-button rendering and live screen-reader qualification remain separate follow-up work; no new control-painting workaround was introduced. No commits are authorized.

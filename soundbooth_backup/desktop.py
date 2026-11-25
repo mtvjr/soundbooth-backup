@@ -46,6 +46,7 @@ class DesktopState:
     preview_scanning: bool = False
     preview_message: str = ""
     durations: tuple[tuple[str, float], ...] = ()
+    authentication_failure: str | None = None
 
 
 class DesktopController:
@@ -83,6 +84,7 @@ class DesktopController:
         self._detail_error = ""
         self._detail_cache: OrderedDict[str, tuple[Book, bytes]] = OrderedDict()
         self._durations: dict[str, float] = {}
+        self._authentication_failure: str | None = None
         self._book_progress: tuple[BookProgress, ...] = ()
         self._local_backups: tuple[LocalBackup, ...] = ()
 
@@ -105,6 +107,7 @@ class DesktopController:
                 preview_scanning=self._preview_scanning,
                 preview_message=self._preview_message,
                 durations=tuple(self._durations.items()),
+                authentication_failure=self._authentication_failure,
             )
 
     @staticmethod
@@ -149,16 +152,25 @@ class DesktopController:
             error = None
         except Cancelled:
             message, phase, error = "Cancelled. Completed backups are preserved.", "cancelled", None
+        except AuthenticationRequired as exc:
+            self._record_session_rejection(self._secret)
+            message, phase, error = str(exc), "failed", str(exc)
         except (BackupError, ValueError, OSError, KeyError) as exc:
             message, phase, error = str(exc), "failed", str(exc)
         except Exception as exc:
             message = error = unexpected_failure(exc, "background operation")
             phase = "failed"
         with self._lock:
+            if error is None and phase == "complete" and self._phase == "loading library":
+                self._authentication_failure = None
             self._message, self._phase = self._safe(message), phase
             self._error = self._safe(error) if error else None
             self._logs.append(self._message)
             self._secret, self._busy = "", False
+
+    def _record_session_rejection(self, token):
+        with self._lock:
+            self._authentication_failure = hashlib.sha256(token.encode()).hexdigest()
 
     def _tools(self, options: Options | None = None) -> AudioTools:
         return AudioTools(self.ffmpeg, self.ffprobe, (options or Options()).audio, self._cancel)
@@ -349,7 +361,9 @@ class DesktopController:
                                 if warning:
                                     self._preview_errors[entry.id] = warning
                             accept(entry, preview)
-                        except (AuthenticationRequired, PersistentNetworkFailure):
+                        except (AuthenticationRequired, PersistentNetworkFailure) as exc:
+                            if isinstance(exc, AuthenticationRequired):
+                                self._record_session_rejection(token)
                             self._emit(
                                 "Automatic library details paused; refresh your session or try again later."
                             )

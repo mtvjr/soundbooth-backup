@@ -4,39 +4,38 @@ from __future__ import annotations
 
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
+import hashlib
 
 from PySide6.QtCore import (
     Qt,
-    QBuffer,
-    QIODevice,
     QSize,
     QUrl,
 )
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QImageReader, QPixmap, QPainter, QPalette
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QPainter, QPalette
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QDoubleSpinBox,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
     QSplitter,
+    QStackedWidget,
     QSizePolicy,
     QToolButton,
     QMessageBox,
     QMenu,
-    QGridLayout,
     QTreeWidget,
     QTreeWidgetItem,
     QStyle,
 )
 
+from .gui_details import MetadataPanel
+from .gui_windows import BackupSettingsWindow
 from .network import NetworkSettings
 from .service import BookProgress, Options
 from .session import validate_session_token
@@ -196,40 +195,35 @@ class LibraryPane(QWidget):
         self.table.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
         self.table.setUniformRowHeights(True)
         self.table.setItemDelegateForColumn(0, TwoLineDelegate(self.table))
-        self.table.setItemDelegateForColumn(1, TwoLineDelegate(self.table))
+        self.table.setItemDelegateForColumn(1, TwoLineDelegate(self.table, bold_primary=False))
         self.table.setAlternatingRowColors(True)
         self.table.setMinimumHeight(280)
         self.table.setEditTriggers(QTreeWidget.EditTrigger.NoEditTriggers)
         self.table.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.header().setStretchLastSection(False)
+        self.table.header().setMinimumSectionSize(24)
         self.table.header().moveSection(4, 1)
-        self.table.setColumnWidth(0, 315)
-        for col, width in ((1, 210), (2, 85), (3, 80), (4, 200)):
+        self.table.setColumnWidth(0, 240)
+        for col, width in ((1, 170), (2, 90), (3, 80), (4, 160)):
             self.table.setColumnWidth(col, width)
         self.table.itemChanged.connect(self._selection_changed)
         self.table.currentItemChanged.connect(self._highlight_changed)
         self.library_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
-        self.library_splitter.addWidget(self.table)
+        self.empty_message = QLabel()
+        self.empty_message.setTextFormat(Qt.TextFormat.PlainText)
+        self.empty_message.setWordWrap(True)
+        self.empty_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.library_stack = QStackedWidget()
+        self.library_stack.addWidget(self.table)
+        self.library_stack.addWidget(self.empty_message)
+        self.library_splitter.addWidget(self.library_stack)
         sidebar = QWidget()
         sidebar.setMinimumWidth(260)
         detail_layout = QVBoxLayout(sidebar)
-        self.detail_heading = QLabel("Book details")
-        self.detail_heading.setTextFormat(Qt.TextFormat.PlainText)
-        self.detail_heading.setWordWrap(True)
-        detail_layout.addWidget(self.detail_heading)
-        self.cover = QLabel("Select a row to view its cover")
-        self.cover.setTextFormat(Qt.TextFormat.PlainText)
-        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover.setFixedHeight(180)
-        detail_layout.addWidget(self.cover)
-        self.detail_text = QPlainTextEdit()
-        self.detail_text.setReadOnly(True)
-        self.detail_text.setAccessibleName("Complete book metadata")
-        self.detail_text.setPlaceholderText(
-            "Highlight a book to preview it. Checkboxes choose books for the actions below."
-        )
-        detail_layout.addWidget(self.detail_text, 1)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        self.details_panel = MetadataPanel()
+        detail_layout.addWidget(self.details_panel, 1)
         self.open_book_button = QPushButton("Open audiobook")
         self.open_book_button.setToolTip("Open audiobook in default player")
         self.open_book_button.clicked.connect(self._open_book)
@@ -240,38 +234,11 @@ class LibraryPane(QWidget):
         self.library_splitter.setSizes([880, 320])
         box.addWidget(self.library_splitter, 1)
 
-        self.settings_toggle = QToolButton()
-        self.settings_toggle.setText("Download settings")
-        self.settings_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.settings_toggle.setArrowType(Qt.ArrowType.RightArrow)
-        self.settings_toggle.setCheckable(True)
-        self.settings_toggle.setToolTip("Edit download settings")
-        self.options_body = QWidget()
-        options = QGridLayout(self.options_body)
-        self.selection_count = QLabel("0 checked")
-        self.no_cover = QCheckBox("Skip cover art")
-        options.addWidget(self.no_cover, 0, 0, 1, 2)
-        self.interval = QDoubleSpinBox()
-        self.interval.setRange(0, 3600)
-        self.interval.setDecimals(1)
-        self.interval.setValue(2)
-        self.interval.setSuffix(" s")
-        options.addWidget(QLabel("Request interval"), 1, 0)
-        options.addWidget(self.interval, 1, 1)
-        self.rate = QDoubleSpinBox()
-        self.rate.setRange(0, 10000)
-        self.rate.setDecimals(1)
-        self.rate.setValue(2)
-        self.rate.setSuffix(" MiB/s")
-        options.addWidget(QLabel("Transfer cap"), 1, 2)
-        options.addWidget(self.rate, 1, 3)
-        self.options_body.setVisible(False)
-        self.settings_toggle.toggled.connect(self._toggle_settings)
-        box.addWidget(self.settings_toggle)
-        box.addWidget(self.options_body)
+        self.settings_dialog = BackupSettingsWindow(self)
+        self.selection_count = QLabel("0 selected")
         self.backup_button = QToolButton()
         self.backup_action = QAction("Back up selected", self.backup_button)
-        self.backup_action.setToolTip("Download selected books.")
+        self.backup_action.setToolTip("Back up selected books.")
         self.backup_action.triggered.connect(self._backup)
         self.backup_button.setDefaultAction(self.backup_action)
         self.backup_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
@@ -284,16 +251,21 @@ class LibraryPane(QWidget):
         self.replace_action.triggered.connect(self._replace_backups)
         self.backup_button.setMenu(menu)
         actions = QHBoxLayout()
-        actions.addWidget(self.selection_count)
         self.selection_note = QLabel()
         self.selection_note.setTextFormat(Qt.TextFormat.PlainText)
         actions.addWidget(self.selection_note)
         actions.addStretch()
+        self.cover_notice = QLabel("Cover art off")
+        self.cover_notice.setToolTip("The next new backup will omit cover art.")
+        self.cover_notice.hide()
+        actions.addWidget(self.cover_notice)
+        actions.addSpacing(10)
+        actions.addWidget(self.selection_count)
         self.verify_button = QPushButton("Verify")
-        self.verify_button.setToolTip("Check selected downloads for damage.")
+        self.verify_button.setToolTip("Check selected backups for damage.")
         self.verify_button.clicked.connect(self._verify_checked)
-        self.delete_button = QPushButton("Delete Selected")
-        self.delete_button.setToolTip("Delete selected downloads")
+        self.delete_button = QPushButton("Delete selected")
+        self.delete_button.setToolTip("Delete selected backups")
         self.delete_button.clicked.connect(self._delete_selected)
         for button in (
             self.verify_button,
@@ -306,15 +278,12 @@ class LibraryPane(QWidget):
     def download_root(self) -> Path:
         value = self.root_edit.text().strip()
         if not value:
-            raise ValueError("Choose a download folder first.")
+            raise ValueError("Choose a backup folder first.")
         return Path(value).expanduser().absolute()
 
-    def _toggle_settings(self, expanded: bool) -> None:
-        self.options_body.setVisible(expanded)
-        self.settings_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
-
     def network_settings(self) -> NetworkSettings:
-        return NetworkSettings(interval=self.interval.value(), mib_per_second=self.rate.value())
+        settings = self.settings_dialog.applied
+        return NetworkSettings(interval=settings.interval, mib_per_second=settings.rate)
 
     def _checked_backups(self):
         local = {row.entry.id: row for row in self.controller.snapshot().local_backups}
@@ -358,6 +327,16 @@ class LibraryPane(QWidget):
             except Exception as error:
                 self._show_error(error)
 
+    def _confirm_destructive(self, title, text, action):
+        dialog = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Cancel, self)
+        confirm = dialog.addButton(action, QMessageBox.ButtonRole.DestructiveRole)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        confirmed = dialog.clickedButton() == confirm
+        dialog.deleteLater()
+        return confirmed
+
     def _delete_selected(self):
         downloaded = set(self._checked_ids(downloaded=True))
         selected = [entry for entry in self.controller.snapshot().entries if entry.id in downloaded]
@@ -366,14 +345,12 @@ class LibraryPane(QWidget):
         titles = "\n".join(entry.title for entry in selected[:10])
         if len(selected) > 10:
             titles += f"\n… and {len(selected) - 10} more"
-        answer = QMessageBox.question(
-            self,
-            "Delete selected downloads?",
-            f"Delete downloaded audiobooks, originals, and unfinished work for {len(selected)} book(s)?\n\n{titles}\n\nLibrary metadata and cover previews will be kept.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+        confirmed = self._confirm_destructive(
+            "Delete selected backups?",
+            f"Delete audiobooks, originals, and unfinished work for {len(selected)} book(s)?\n\n{titles}\n\nLibrary metadata and cover previews will be kept.",
+            "Delete",
         )
-        if answer == QMessageBox.StandardButton.Yes:
+        if confirmed:
             try:
                 self._start_action()
                 self.controller.delete_selected([entry.id for entry in selected], self.download_root())
@@ -409,8 +386,8 @@ class LibraryPane(QWidget):
     def _pick_root(self):
         path = QFileDialog.getExistingDirectory(self, "Choose backup folder", self.root_edit.text())
         if path:
-            self.root_chosen.emit()
             self.root_edit.setText(path)
+            self.root_chosen.emit()
 
     def _validate_token(self):
         try:
@@ -420,21 +397,36 @@ class LibraryPane(QWidget):
         except ValueError as exc:
             self._token_valid = False
             message = str(exc)
-        self.token_status.setText("✓" if self._token_valid else "✕")
+        self._token_message = message
+        self._render_token_status(self.controller.snapshot())
+        self.load_button.setEnabled(self._token_valid and not self.controller.snapshot().busy)
+        self._update_file_actions()
+
+    def _render_token_status(self, state):
+        rejected = (
+            state.authentication_failure == hashlib.sha256(self.token.text().strip().encode()).hexdigest()
+        )
+        valid = self._token_valid and not rejected
+        message = (
+            "Soundbooth rejected this session. Copy a new session cookie, then refresh the library."
+            if rejected
+            else self._token_message
+        )
+        self.token_status.setText("✓" if valid else "✕")
         palette = self.token_status.palette()
         dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
-        color = (
-            ("#70d68c" if dark else "#237a3b") if self._token_valid else ("#ff8078" if dark else "#b42318")
-        )
+        color = ("#70d68c" if dark else "#237a3b") if valid else ("#ff8078" if dark else "#b42318")
         palette.setColor(QPalette.ColorRole.WindowText, QColor(color))
         self.token_status.setPalette(palette)
         self.token_status.setToolTip(message)
         self.token_status.setAccessibleName(
-            "Session cookie format valid" if self._token_valid else "Session cookie format invalid"
+            "Session cookie rejected"
+            if rejected
+            else "Session cookie format valid"
+            if valid
+            else "Session cookie format invalid"
         )
         self.token_status.setAccessibleDescription(message)
-        self.load_button.setEnabled(self._token_valid and not self.controller.snapshot().busy)
-        self._update_file_actions()
 
     def _load_library(self):
         self._start_action()
@@ -454,14 +446,12 @@ class LibraryPane(QWidget):
         titles = "\n".join(entry.title for entry in selected[:10])
         if len(selected) > 10:
             titles += f"\n… and {len(selected) - 10} more"
-        answer = QMessageBox.question(
-            self,
-            "Replace checked backups?",
+        confirmed = self._confirm_destructive(
+            "Replace selected backups?",
             f"Delete existing backups and cached audio for {len(selected)} checked book(s), then download them again?\n\n{titles}\n\nExisting files are removed before replacement succeeds. Library metadata and cover previews are kept.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            "Replace",
         )
-        if answer == QMessageBox.StandardButton.Yes:
+        if confirmed:
             self._backup(replace_existing=True)
 
     def _backup(self, *, replace_existing=False):
@@ -469,9 +459,9 @@ class LibraryPane(QWidget):
         try:
             ids = self._checked_ids() if replace_existing else self._backup_ids()
             if not ids:
-                raise ValueError("Check at least one book that is not already downloaded.")
+                raise ValueError("Select at least one book that is not already backed up.")
             options = Options(
-                no_cover=self.no_cover.isChecked(),
+                no_cover=self.settings_dialog.applied.no_cover,
                 replace_backups=replace_existing,
             )
             offline = {row.entry.id for row in self._checked_backups() if row.run_id and row.offline}
@@ -484,7 +474,7 @@ class LibraryPane(QWidget):
                 options,
                 self.network_settings(),
             )
-            self.no_cover.setChecked(False)
+            self.settings_dialog.consume_cover_choice()
         except Exception as exc:
             self._show_error(exc)
 
@@ -515,7 +505,8 @@ class LibraryPane(QWidget):
                 authors.setdefault(key, set()).add(entry.author.strip())
                 episodes.setdefault(key, []).append(entry.ordinal)
                 if key not in groups:
-                    label = " — ".join(v for v in (entry.series, entry.season or "Unspecified season") if v)
+                    label = entry.season or "Unspecified season"
+                    context = " — ".join(filter(None, (entry.series, label)))
                     group = QTreeWidgetItem([label, entry.series])
                     font = group.font(0)
                     font.setBold(True)
@@ -527,11 +518,13 @@ class LibraryPane(QWidget):
                         | Qt.ItemFlag.ItemIsAutoTristate
                     )
                     group.setCheckState(0, Qt.CheckState.Unchecked)
-                    group.setToolTip(0, "Select all books in this season, including hidden books.")
+                    group.setToolTip(
+                        0, f"{context}\nSelect all books in this season, including hidden books."
+                    )
                     self.table.addTopLevelItem(group)
                     group.setExpanded(True)
                     groups[key] = group
-                    self._group_progress_widgets[key] = self._add_progress_cell(group, label)
+                    self._group_progress_widgets[key] = self._add_progress_cell(group, context)
                     self._group_members[key] = []
                 item = QTreeWidgetItem([entry.title, entry.series])
                 item.setData(0, SUBTITLE_ROLE, entry.author)
@@ -556,7 +549,11 @@ class LibraryPane(QWidget):
             for key, group in groups.items():
                 label = ", ".join(sorted(filter(None, authors[key]), key=str.casefold))
                 group.setData(0, SUBTITLE_ROLE, label)
-                group.setData(0, Qt.ItemDataRole.AccessibleTextRole, f"{group.text(0)}, {label}".rstrip(", "))
+                group.setData(
+                    0,
+                    Qt.ItemDataRole.AccessibleTextRole,
+                    ", ".join(filter(None, (key[0], group.text(0), label))),
+                )
                 episode_label = episode_ranges(episodes[key])
                 self._set_series_details(group, series_details(key[1], episode_label, group=True))
             self._tree_entries = state.entries
@@ -573,9 +570,11 @@ class LibraryPane(QWidget):
         if current in self._book_items and not self._book_items[current].isHidden():
             self.table.setCurrentItem(self._book_items[current])
         elif selected_item is not None and selected_item.isHidden():
+            self.table.clearSelection()
             self.table.selectionModel().clearCurrentIndex()
         self._updating_table = False
         self._update_selection_count()
+        self._update_empty_state(state)
         self._highlight_changed()
 
     def _highlighted_id(self):
@@ -598,10 +597,12 @@ class LibraryPane(QWidget):
         if state.detail_book:
             durations[state.detail_book.id] = sum(c.duration_seconds for c in state.detail_book.chapters)
         for book_id, item in self._book_items.items():
-            item.setText(2, duration_text(durations[book_id]) if book_id in durations else "")
-            item.setText(3, size_text(sizes[book_id]) if book_id in sizes else "")
-            item.setToolTip(2, item.text(2))
-            item.setToolTip(3, f"{sizes[book_id]:,} bytes" if book_id in sizes else "")
+            item.setText(2, duration_text(durations[book_id]) if book_id in durations else "—")
+            item.setText(3, size_text(sizes[book_id]) if book_id in sizes else "—")
+            item.setToolTip(2, item.text(2) if book_id in durations else "Duration not available yet.")
+            item.setToolTip(
+                3, f"{sizes[book_id]:,} bytes" if book_id in sizes else "No audiobook size available."
+            )
         for index in range(self.table.topLevelItemCount()):
             group = self.table.topLevelItem(index)
             if group is None:
@@ -612,12 +613,14 @@ class LibraryPane(QWidget):
                 if (child := group.child(i)) is not None
             ]
             known = [durations[book_id] for book_id in members if book_id in durations]
-            duration = duration_text(sum(known)) if known else ""
+            duration = duration_text(sum(known)) if known else "—"
             group.setText(2, ("≥ " if known and len(known) < len(members) else "") + duration)
             group.setToolTip(2, f"Duration available for {len(known)}/{len(members)} books.")
             known_sizes = [sizes[book_id] for book_id in members if book_id in sizes]
-            group.setText(3, size_text(sum(known_sizes)) if known_sizes else "")
-            group.setToolTip(3, "Size of downloaded audiobooks.")
+            group.setText(3, size_text(sum(known_sizes)) if known_sizes else "—")
+            group.setToolTip(
+                3, "Size of saved audiobooks." if known_sizes else "No audiobook sizes available."
+            )
 
     def _add_progress_cell(self, item, title):
         cell = QWidget()
@@ -664,13 +667,13 @@ class LibraryPane(QWidget):
             icon_widget.clear()
             icon_widget.setAccessibleName("")
             icon_widget.setToolTip("")
-            stage_label.setText("Not downloaded")
+            stage_label.setText("Not backed up")
             stage_label.setToolTip("")
             bar.setRange(0, 1)
             bar.setValue(0)
             label.setText("—")
-            bar.setToolTip("Not downloaded.")
-            bar.setAccessibleDescription("Not downloaded.")
+            bar.setToolTip("Not backed up.")
+            bar.setAccessibleDescription("Not backed up.")
             label.setToolTip("")
             return
         icon, stage = progress_indicator(row)
@@ -702,74 +705,70 @@ class LibraryPane(QWidget):
         book_id = self._highlighted_id()
         entry = next((e for e in state.entries if e.id == book_id), None)
         book = state.detail_book if state.detail_id == book_id else None
-        cover_bytes = state.detail_cover if book else b""
+        cover = state.detail_cover if book else b""
         error = state.detail_error if state.detail_id == book_id else ""
-        key = (entry, book, cover_bytes, error, state.busy)
+        local = next((row for row in state.local_backups if row.entry.id == book_id), None)
+        size = local.size_bytes if local else None
+        duration = (
+            sum(c.duration_seconds for c in book.chapters)
+            if book
+            else dict(state.durations).get(book_id, local.duration_seconds if local else None)
+        )
+        key = (entry, book, cover, error, duration, size, state.busy, state.preview_scanning)
         if key == self._detail_rendered:
             return
         self._detail_rendered = key
-        self.cover.clear()
-        self.cover.setText("No cover available" if book else "Select a book row")
-        self.detail_heading.setText(book.title if book else entry.title if entry else "Book details")
         if entry is None:
-            self.detail_text.clear()
+            self.details_panel.show_metadata(
+                "Book details", [], "", [], [], b"", "Highlight a book to view its information."
+            )
             return
-        lines = [
-            f"Title: {book.title if book else entry.title}",
-            f"Author: {(book.author if book else entry.author) or 'Not supplied'}",
-            f"Series: {(book.series if book else entry.series) or 'Not supplied'}",
-            f"Season: {entry.season or 'Not supplied'}",
-            f"Order: {entry.ordinal or 'Not supplied'}",
-            f"Book ID: {entry.id}",
+        information = [
+            ("Author", (book.author if book else entry.author) or "—"),
+            ("Series", (book.series if book else entry.series) or "—"),
+            ("Season", season_number(entry.season) or "—"),
+            ("Episode", entry.ordinal or "—"),
+            ("Duration", duration_text(duration) if duration is not None else "—"),
+            ("File size", size_text(size) if size is not None else "—"),
         ]
+        identifiers = [("Book ID", entry.id)]
+        chapters = []
+        description = ""
+        notice = error
         if book:
-            seconds = round(sum(c.duration_seconds for c in book.chapters))
-            lines += [
-                f"Duration: {seconds // 3600}:{seconds % 3600 // 60:02}:{seconds % 60:02}",
-                f"Contributors: {', '.join(book.contributors) or 'Not supplied'}",
-                f"Chapters: {len(book.chapters)}",
-                "",
-                "Description",
-                book.description or "Not supplied",
-                "",
-                "Chapter list",
+            information += [
+                ("Contributors", ", ".join(book.contributors) or "—"),
+                ("Chapters", str(len(book.chapters))),
             ]
+            description = book.description or "No description available."
             for n, chapter in enumerate(book.chapters, 1):
-                lines.append(f"{n}. {chapter.title} ({chapter.duration_seconds:g} s)")
-                lines.append(f"   ID: {chapter.id}; revision: {chapter.revision or 'Not supplied'}")
-        else:
-            pending = (
+                chapters.append(
+                    (f"Chapter {n}", f"{chapter.title}\n{duration_text(chapter.duration_seconds)}")
+                )
+                identifiers += [
+                    (f"Chapter {n} ID", chapter.id),
+                    (f"Chapter {n} revision", chapter.revision or "—"),
+                    (f"Chapter {n} seconds", f"{chapter.duration_seconds:g}"),
+                ]
+        elif not error:
+            notice = (
                 "Metadata and cover art are loading in the background."
                 if state.preview_scanning
                 else "Details will load after the current task."
                 if state.busy
                 else "Loading complete metadata…"
                 if self._token_valid
-                else "Enter a valid token to load details."
+                else "Enter a valid session cookie to load details."
             )
-            lines += [
-                "",
-                "Metadata could not be loaded." if error else pending,
-            ]
-        if cover_bytes:
-            buffer = QBuffer()
-            buffer.setData(cover_bytes)
-            buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-            reader = QImageReader(buffer)
-            size = reader.size()
-            if size.isValid() and size.width() * size.height() <= 16_000_000:
-                reader.setScaledSize(size.scaled(240, 180, Qt.AspectRatioMode.KeepAspectRatio))
-                image = reader.read()
-                if not image.isNull():
-                    self.cover.setPixmap(QPixmap.fromImage(image))
-                else:
-                    self.cover.setText("Cover image could not be displayed")
-            else:
-                self.cover.setText("Cover image is invalid or too large")
-            buffer.close()
-        if error:
-            lines += ["", error]
-        self.detail_text.setPlainText("\n".join(lines))
+        self.details_panel.show_metadata(
+            book.title if book else entry.title,
+            information,
+            description,
+            chapters,
+            identifiers,
+            cover,
+            notice,
+        )
 
     def _maybe_load_details(self):
         book_id = self._highlighted_id()
@@ -801,8 +800,27 @@ class LibraryPane(QWidget):
         self._update_selection_count()
 
     def _update_selection_count(self):
-        self.selection_count.setText(f"{len(self._selected_ids)} checked")
+        hidden = sum(
+            self._book_items[book_id].isHidden()
+            for book_id in self._selected_ids
+            if book_id in self._book_items
+        )
+        self.selection_count.setText(
+            f"{len(self._selected_ids)} selected" + (f" · {hidden} hidden" if hidden else "")
+        )
         self._update_file_actions()
+
+    def _update_empty_state(self, state):
+        visible = any(not item.isHidden() for item in self._book_items.values())
+        message = (
+            "No matching books."
+            if state.entries
+            else "Loading library…"
+            if state.busy
+            else "Refresh Library to load your purchases."
+        )
+        self.empty_message.setText(message)
+        self.library_stack.setCurrentWidget(self.table if visible else self.empty_message)
 
     def _stage_icon(self, icon):
         image = self.style().standardIcon(icon).pixmap(QSize(16, 16), self.devicePixelRatioF())
@@ -821,6 +839,8 @@ class LibraryPane(QWidget):
         return image
 
     def update_state(self, state: DesktopState, *, allow_details: bool = True) -> None:
+        self._render_token_status(state)
+        self.cover_notice.setVisible(self.settings_dialog.applied.no_cover)
         mutable = (
             self.load_button,
             self.search,
@@ -831,12 +851,10 @@ class LibraryPane(QWidget):
             self.token,
             self.root_edit,
             self.pick_root,
-            self.no_cover,
-            self.interval,
-            self.rate,
             self.delete_button,
             self.clear_cache_button,
         )
+        self.settings_dialog.set_editable(not state.busy)
         for widget in mutable:
             widget.setEnabled(not state.busy)
         for widget in (self.table, self.search, self.select_visible, self.select_none):
@@ -848,6 +866,7 @@ class LibraryPane(QWidget):
             self._selected_ids.intersection_update(entry.id for entry in state.entries)
             self._render_library()
         self._render_metrics(state)
+        self._update_empty_state(state)
         progress_by_id = {row.entry.id: row.progress for row in state.local_backups}
         progress_by_id.update({row.book_id: row for row in state.book_progress})
         active_ids = (
@@ -870,7 +889,7 @@ class LibraryPane(QWidget):
                 (
                     titles[book_id],
                     progress_by_id.get(
-                        book_id, BookProgress(book_id, status="unfinished", activity="Not downloaded")
+                        book_id, BookProgress(book_id, status="unfinished", activity="Not backed up")
                     ),
                 )
                 for book_id in participating

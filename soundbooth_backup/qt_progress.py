@@ -102,6 +102,10 @@ SUBTITLE_ROLE = Qt.ItemDataRole.UserRole + 1
 class TwoLineDelegate(MacCheckboxDelegate):
     """Display primary and secondary text with Qt's style and native check interaction."""
 
+    def __init__(self, parent=None, *, bold_primary=True):
+        super().__init__(parent)
+        self.bold_primary = bold_primary
+
     def sizeHint(self, option, index):
         view = QStyleOptionViewItem(option)
         self.initStyleOption(view, index)
@@ -137,7 +141,7 @@ class TwoLineDelegate(MacCheckboxDelegate):
                 )
             )
             font = QFont(view.font)
-            font.setBold(True)
+            font.setBold(self.bold_primary)
             painter.setFont(font)
             line_height = painter.fontMetrics().height()
             top = rect.center().y() - line_height
@@ -165,7 +169,7 @@ class TwoLineDelegate(MacCheckboxDelegate):
 def progress_indicator(row: BookProgress) -> tuple[QStyle.StandardPixmap, str]:
     """Show the most advanced active stage while the tooltip retains all work."""
     terminal = {
-        "downloaded": (QStyle.StandardPixmap.SP_DialogApplyButton, "Downloaded"),
+        "downloaded": (QStyle.StandardPixmap.SP_DialogApplyButton, "Backed up"),
         "unfinished": (QStyle.StandardPixmap.SP_MediaPause, "Unfinished"),
         "published": (QStyle.StandardPixmap.SP_DialogApplyButton, "Completed"),
         "reused": (QStyle.StandardPixmap.SP_MessageBoxInformation, "Reused"),

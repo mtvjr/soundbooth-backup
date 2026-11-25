@@ -64,7 +64,7 @@ class PreferencesStore:
             warning += " Session could not be restored from the OS credential store."
         return settings, token, warning.strip()
 
-    def save(self, root: str, widths: list[int], token: str | None) -> str:
+    def save(self, root: str, widths: list[int], token: str | None, windows: dict | None = None) -> str:
         warning = ""
         try:
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -72,7 +72,7 @@ class PreferencesStore:
             try:
                 with os.fdopen(fd, "w") as stream:
                     json.dump(
-                        {"download_root": root, "column_widths": widths},
+                        {"download_root": root, "column_widths": widths, "window_geometry": windows or {}},
                         stream,
                     )
                     stream.flush()
@@ -100,11 +100,11 @@ class PreferencesSession:
         self.store = store
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="desktop-preferences")
         self.restore: Future[tuple[dict, str, str]] | None = self.executor.submit(store.load)
-        self.pending: tuple[str, list[int], str | None] | None = None
+        self.pending: tuple[str, list[int], str | None, dict | None] | None = None
         self.active: Future[str] | None = None
 
-    def schedule(self, root, widths, token):
-        self.pending = (root, widths, token)
+    def schedule(self, root, widths, token, windows=None):
+        self.pending = (root, widths, token, windows)
 
     def poll(self) -> str:
         warning = ""

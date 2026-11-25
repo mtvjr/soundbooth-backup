@@ -51,6 +51,21 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(state.error)
         return state
 
+    def test_authentication_failure_marks_session_until_successful_refresh(self):
+        import hashlib
+        from soundbooth_backup.errors import AuthenticationRequired
+
+        with (
+            patch("soundbooth_backup.desktop.NetworkClient"),
+            patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
+        ):
+            provider.return_value.library.side_effect = AuthenticationRequired("Session expired")
+            self.controller.load_library("synthetic-session")
+            state = self.wait_idle()
+        self.assertEqual(state.authentication_failure, hashlib.sha256(b"synthetic-session").hexdigest())
+        self.assertNotIn("synthetic-session", repr(state))
+        self.assertIsNone(self.load("synthetic-session").authentication_failure)
+
     def test_completed_discovery_after_restart_checks_and_relinks_visible_files(self):
         book = Book("b", "Saved book", (Chapter("c", "Opening", 1),), author="Author")
         with Store(self.root).lock() as store:

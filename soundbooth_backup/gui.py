@@ -11,6 +11,7 @@ from PySide6.QtCore import (
     QCoreApplication,
     QEvent,
     QStandardPaths,
+    QByteArray,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,7 +19,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QVBoxLayout,
@@ -32,6 +32,7 @@ from .diagnostics import unexpected_failure
 
 
 from .gui_library import LibraryPane
+from .gui_windows import ActivityWindow
 
 
 class MainWindow(QMainWindow):
@@ -46,7 +47,6 @@ class MainWindow(QMainWindow):
         self._root_touched = False
         self._token_touched = False
         self._pending_close = False
-        self._last_logs = None
         self._local_root = None
         self._local_error = ""
         self.setWindowTitle("Soundbooth Backup")
@@ -60,11 +60,10 @@ class MainWindow(QMainWindow):
         self.local_timer.setSingleShot(True)
         self.local_timer.setInterval(600)
         self.local_timer.timeout.connect(self._load_local_library)
-        self.library.root_edit.textChanged.connect(lambda: self.local_timer.start())
+        self.library.root_edit.editingFinished.connect(self._commit_root)
         self.library.root_edit.textEdited.connect(self._mark_root_edited)
         self.library.token.textEdited.connect(self._mark_token_edited)
-        for edit in (self.library.token, self.library.root_edit):
-            edit.textChanged.connect(lambda: self.settings_timer.start())
+        self.library.token.textChanged.connect(lambda: self.settings_timer.start())
         self.library.table.header().sectionResized.connect(lambda: self.settings_timer.start())
         self.timer = QTimer(self)
         self.timer.setInterval(200)
@@ -77,15 +76,20 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(root)
         self.library = LibraryPane(self.controller, self._show_error, self._start_action)
         layout.addWidget(self.library, 1)
-        self.library.root_chosen.connect(self._mark_root_edited)
-        self.library.root_edit.textChanged.connect(lambda value: self.controller.change_root(Path(value)))
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(500)
-        self.log_view.setMaximumHeight(72)
-        self.log_view.setAccessibleName("Recent task log")
-        layout.addWidget(self.log_view)
+        self.library.root_chosen.connect(self._root_chosen)
+        self.activity_dialog = ActivityWindow(self)
+        self.activity_button = QPushButton("Activity…")
+        self.activity_button.setToolTip("Show recent activity.")
+        self.activity_button.clicked.connect(self.activity_dialog.present)
+        self.settings_button = QPushButton("Backup settings…")
+        self.settings_button.setToolTip("Edit backup settings")
+        self.settings_button.clicked.connect(self.library.settings_dialog.present)
+        for window in (self.activity_dialog, self.library.settings_dialog):
+            window.geometry_changed.connect(lambda: self.settings_timer.start())
         footer = QHBoxLayout()
+        footer.addWidget(self.settings_button)
+        footer.addWidget(self.activity_button)
+        footer.addSpacing(12)
         self.status = QLabel("Ready")
         self.status.setAccessibleName("Task status")
         self.status.setWordWrap(True)
@@ -115,12 +119,20 @@ class MainWindow(QMainWindow):
     def _start_action(self):
         self._local_error = ""
 
+    def _show_failure(self, message: str, *, failed: bool = False) -> None:
+        self.error_label.setText(message.splitlines()[0] if message else "")
+        self.error_label.setToolTip(message)
+        self.activity_button.setText("Activity · Errors…" if message or failed else "Activity…")
+        self.activity_button.setToolTip(
+            "View failure details." if message or failed else "Show recent activity."
+        )
+
     def _show_error(self, error):
         if isinstance(error, (BackupError, ValueError, KeyError, OSError)):
             self._local_error = str(error)
         else:
             self._local_error = unexpected_failure(error, "desktop action")
-        self.error_label.setText(self._local_error)
+        self._show_failure(self._local_error)
         self.status.setText(self._local_error)
         return self._local_error
 
@@ -146,7 +158,10 @@ class MainWindow(QMainWindow):
         if not state.busy and not state.error and not state.book_progress and state.preview_message:
             status = state.preview_message
         self.status.setText(status)
-        self.error_label.setText(state.error or self._local_error)
+        self._show_failure(
+            state.error or self._local_error,
+            failed=any(row.status == "failed" for row in state.book_progress),
+        )
         stopped = (
             {"failed": "Finished with failures", "cancelled": "Cancelled"}.get(state.phase, "")
             if not state.busy
@@ -158,8 +173,7 @@ class MainWindow(QMainWindow):
                 total = sum(row.total_steps or 0 for row in state.book_progress)
                 self.progress.setRange(0, total)
                 self.progress.setValue(completed)
-                remaining = "unfinished" if stopped else "remaining"
-                label = f"Tasks completed {completed}/{total} · {total - completed} {remaining}"
+                label = f"{completed} of {total} tasks"
                 if stopped:
                     label += f" · {stopped}"
                 self.progress_label.setText(label)
@@ -168,7 +182,7 @@ class MainWindow(QMainWindow):
                 self.progress.setRange(0, 1)
                 self.progress.setValue(0)
                 self.progress_label.setText(
-                    f"Tasks completed {completed}/? · {stopped or 'discovering totals'}"
+                    f"{completed} tasks completed · {stopped or 'discovering totals'}"
                 )
                 self.progress.setAccessibleDescription(
                     stopped or "Total task count is unknown until metadata is loaded"
@@ -179,11 +193,8 @@ class MainWindow(QMainWindow):
             self.progress_label.setText(state.phase if state.busy else "Ready")
         self.cancel_button.setEnabled(state.busy)
         self.library.update_state(state, allow_details=not self._pending_close)
-        if state.logs != self._last_logs:
-            self._last_logs = state.logs
-            self.log_view.setPlainText("\n".join(state.logs[-500:]))
-            scrollbar = self.log_view.verticalScrollBar()
-            scrollbar.setValue(scrollbar.maximum())
+        logs = state.logs + ((self._local_error,) if self._local_error else ())
+        self.activity_dialog.set_entries(logs)
         if self._pending_close:
             if state.busy:
                 return
@@ -208,6 +219,8 @@ class MainWindow(QMainWindow):
             return
         self.timer.stop()
         self.local_timer.stop()
+        self.library.settings_dialog.close()
+        self.activity_dialog.close()
         self._close_settings()
         self.library.token.clear()
         self.controller.close()
@@ -220,7 +233,7 @@ class MainWindow(QMainWindow):
             self.local_timer.start()
             return
         try:
-            root = self.library.download_root()
+            root = self.controller.root
             if root != self._local_root:
                 self.controller.refresh_local(root)
                 self._local_root = root
@@ -240,13 +253,32 @@ class MainWindow(QMainWindow):
         except ValueError:
             token = None  # An incomplete edit must not replace a previously saved session.
         self.preferences.schedule(
-            self.library.root_edit.text(),
+            str(self.controller.root),
             [self.library.table.columnWidth(i) for i in range(self.library.table.columnCount())],
             token,
+            {name: bytes(window.saveGeometry()).hex() for name, window in self._utility_windows().items()},
         )
+
+    def _utility_windows(self):
+        return {"settings": self.library.settings_dialog, "activity": self.activity_dialog}
 
     def _mark_root_edited(self, *_):
         self._root_touched = True
+
+    def _root_chosen(self):
+        self._mark_root_edited()
+        self._commit_root()
+
+    def _commit_root(self):
+        try:
+            root = self.library.download_root()
+            if root != self.controller.root:
+                self.controller.change_root(root)
+                self._local_root = None
+                self._load_local_library()
+            self.settings_timer.start()
+        except (BackupError, ValueError, OSError) as error:
+            self._show_error(error)
 
     def _mark_token_edited(self, *_):
         self._token_touched = True
@@ -261,6 +293,7 @@ class MainWindow(QMainWindow):
             root = settings.get("download_root")
             if not self._root_override and not self._root_touched and isinstance(root, str) and root:
                 self.library.root_edit.setText(root)
+                self.controller.change_root(Path(root).expanduser().absolute())
             if not self._token_touched and token:
                 self.library.token.setText(token)
             widths = settings.get("column_widths")
@@ -270,6 +303,15 @@ class MainWindow(QMainWindow):
                 for i, width in enumerate(widths):
                     if type(width) is int and 24 <= width <= 3000:
                         self.library.table.setColumnWidth(i, width)
+            geometries = settings.get("window_geometry", {})
+            if isinstance(geometries, dict):
+                for name, window in self._utility_windows().items():
+                    value = geometries.get(name)
+                    if not window.opened and isinstance(value, str) and len(value) <= 16384:
+                        try:
+                            window.restoreGeometry(QByteArray(bytes.fromhex(value)))
+                        except ValueError:
+                            pass
             if warning:
                 self._local_error = warning
         warning = self.preferences.poll()
