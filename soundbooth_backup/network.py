@@ -258,6 +258,8 @@ class NetworkClient:
                         raise InvalidMedia("Transfer exceeds the configured size limit")
                     self._pace_bytes(len(chunk))
                     sink.write(chunk)
+                    if self.coordinator:
+                        self.coordinator.record_bytes(len(chunk))
                 if expected is not None and total != expected:
                     raise _RetryTransfer()
                 self._check_cancel()

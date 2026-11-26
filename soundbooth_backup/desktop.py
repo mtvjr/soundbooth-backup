@@ -47,6 +47,7 @@ class DesktopState:
     preview_message: str = ""
     durations: tuple[tuple[str, float], ...] = ()
     authentication_failure: str | None = None
+    download_rate: float = 0.0
 
 
 class DesktopController:
@@ -108,6 +109,7 @@ class DesktopController:
                 preview_message=self._preview_message,
                 durations=tuple(self._durations.items()),
                 authentication_failure=self._authentication_failure,
+                download_rate=self._transfers.download_rate(),
             )
 
     @staticmethod
@@ -653,7 +655,15 @@ class DesktopController:
         self._start("resuming", lambda: self._resume_run(token, run_id, root, settings), token, ())
         self.root = root
 
-    def _resume_run(self, token: str, run_id: str, root: Path, settings: NetworkSettings, on_progress=None):
+    def _resume_run(
+        self,
+        token: str,
+        run_id: str,
+        root: Path,
+        settings: NetworkSettings,
+        on_progress=None,
+        entry_order=None,
+    ):
         with Store(root).lock(exclusive=False) as inspection:
             saved = inspection.load_run(run_id)
         options = Options.from_dict(saved["settings"]["options"])
@@ -680,6 +690,9 @@ class DesktopController:
             with Store(root).lock() as store:
                 self._warnings(store)
                 entries = [LibraryEntry(**e) for e in saved["settings"]["entries"]]
+                if entry_order is not None:
+                    rank = {book_id: i for i, book_id in enumerate(entry_order)}
+                    entries.sort(key=lambda entry: rank[entry.id])
                 report = BackupService(
                     store,
                     SoundboothProvider(client),
@@ -736,12 +749,13 @@ class DesktopController:
             token = self._token(token)
         if fresh and hashlib.sha256(token.encode()).hexdigest() != self._catalog_session:
             raise ValueError("Your session changed. Refresh Library before starting new backups.")
-        groups: dict[str | None, set[str]] = {}
-        for row in rows:
-            assert row.run_id is not None
-            groups.setdefault(row.run_id, set()).add(row.entry.id)
-        if fresh:
-            groups[None] = {entry.id for entry in fresh}
+        groups: list[tuple[str | None, list[LibraryEntry]]] = []
+        for entry in entries:
+            run_id = local[entry.id].run_id if entry.id in resuming else None
+            if groups and groups[-1][0] == run_id:
+                groups[-1][1].append(entry)
+            else:
+                groups.append((run_id, [entry]))
         progress = {entry.id: BookProgress(entry.id) for entry in entries}
 
         def observe(updates):
@@ -751,7 +765,9 @@ class DesktopController:
         def operation():
             failures: list[str] = []
             outputs: list[str] = []
-            for run_id, book_ids in groups.items():
+            visited_runs: set[str] = set()
+            for run_id, batch in groups:
+                book_ids = [entry.id for entry in batch]
                 if self._cancel.is_set():
                     break
                 try:
@@ -759,13 +775,36 @@ class DesktopController:
                         self._outputs = ()
                     if run_id is None:
                         message = self._backup_entries(
-                            token, fresh, root, options or Options(), network or NetworkSettings(), observe
+                            token, batch, root, options or Options(), network or NetworkSettings(), observe
                         )
                     else:
                         with Store(root).lock() as store:
-                            selected_run = store.split_run(run_id, book_ids)
+                            current_run = run_id
+                            if run_id in visited_runs:
+                                # An earlier batch may have split this saved run. Find
+                                # the remaining child's current identity without changing its inputs.
+                                current_run = next(
+                                    (
+                                        run["id"]
+                                        for run in reversed(store.list_runs())
+                                        if run["status"] in ("Active", "Resumable")
+                                        and set(book_ids)
+                                        <= {
+                                            entry["id"]
+                                            for entry in run["settings"].get("entries", run["books"])
+                                        }
+                                    ),
+                                    run_id,
+                                )
+                            selected_run = store.split_run(current_run, set(book_ids))
+                            visited_runs.add(run_id)
                         message = self._resume_run(
-                            token.strip(), selected_run, root, network or NetworkSettings(), observe
+                            token.strip(),
+                            selected_run,
+                            root,
+                            network or NetworkSettings(),
+                            observe,
+                            entry_order=book_ids,
                         )
                     self._emit(message)
                     for book_id in book_ids:

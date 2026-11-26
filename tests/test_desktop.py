@@ -535,6 +535,48 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(state.phase, "complete")
         self.assertEqual({row.book_id for row in state.book_progress}, {"a", "b"})
 
+    def test_backup_keeps_requested_order_across_interleaved_fresh_and_saved_work(self):
+        self.entries = [LibraryEntry(key, key.upper()) for key in ("d", "b", "a", "c")]
+        self.load()
+        known = {entry.id: entry for entry in self.entries}
+        rows = tuple(LocalBackup(known[key], run_id="original") for key in ("b", "d"))
+        self.controller._local_backups = rows
+        store = MagicMock()
+        store.lock.return_value.__enter__.return_value = store
+        store.split_run.side_effect = ["selected-b", "selected-d"]
+        store.list_runs.return_value = [
+            {
+                "id": "remaining",
+                "status": "Resumable",
+                "books": [],
+                "settings": {"entries": [known["d"].to_dict()]},
+            }
+        ]
+        calls = []
+
+        def fresh(token, entries, *args):
+            calls.append(("fresh", [entry.id for entry in entries]))
+            return "Completed"
+
+        def resume(token, run_id, *args, entry_order=None):
+            calls.append(("resume", entry_order))
+            return "Completed"
+
+        with (
+            patch("soundbooth_backup.desktop.Store", return_value=store),
+            patch.object(self.controller, "_read_local", return_value=rows),
+            patch.object(self.controller, "_resume_run", side_effect=resume),
+            patch.object(self.controller, "_backup_entries", side_effect=fresh),
+        ):
+            self.controller.backup_selected("secret", ["a", "b", "c", "d"], self.root)
+            state = self.wait_idle()
+        self.assertEqual(state.phase, "complete")
+        self.assertEqual(calls, [("fresh", ["a"]), ("resume", ["b"]), ("fresh", ["c"]), ("resume", ["d"])])
+        self.assertEqual(
+            [call.args for call in store.split_run.call_args_list],
+            [("original", {"b"}), ("remaining", {"d"})],
+        )
+
     def test_replacement_starts_fresh_even_for_a_downloaded_book(self):
         from soundbooth_backup.service import Options
 

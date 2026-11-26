@@ -257,6 +257,15 @@ class GuiTests(unittest.TestCase):
         self.window._save_settings()
         self.assertIn("activity", preferences.schedule.call_args.args[3])
 
+    def test_download_rate_appears_next_to_overall_progress_only_while_active(self):
+        self.controller.state = replace(self.controller.state, download_rate=2 * 1024**2)
+        self.window._poll()
+        self.assertEqual(self.window.rate_label.text(), "2.0 MiB/s")
+        self.assertFalse(self.window.rate_label.isHidden())
+        self.controller.state = replace(self.controller.state, download_rate=0)
+        self.window._poll()
+        self.assertTrue(self.window.rate_label.isHidden())
+
     def test_activity_preserves_reading_position_and_selection(self):
         from PySide6.QtGui import QTextCursor
 
@@ -621,7 +630,7 @@ class GuiTests(unittest.TestCase):
         self.app.processEvents()
         pane = self.window.library
         group = pane.table.topLevelItem(0)
-        self.assertEqual(group.text(0), "Season 1")
+        self.assertEqual(group.text(0), "Series — Season 1")
         self.assertIn("Series, Season 1", group.data(0, Qt.ItemDataRole.AccessibleTextRole))
         self.assertIn("Series", group.toolTip(0))
         count = pane.selection_count.mapTo(self.window, pane.selection_count.rect().center())
@@ -1384,6 +1393,25 @@ class GuiTests(unittest.TestCase):
             [groups[2].child(i).text(0) for i in range(groups[2].childCount())],
             ["Z comes first", "A comes second"],
         )
+        self.assertEqual(self.controller.state.entries, entries)
+
+    def test_backup_selection_follows_tree_order_including_filtered_and_collapsed_books(self):
+        entries = (
+            LibraryEntry("z", "Last show", series="Zulu", season="Season 1", ordinal="1"),
+            LibraryEntry("ten", "Episode ten", series="Alpha", season="Season 1", ordinal="10"),
+            LibraryEntry("next", "Next season", series="Alpha", season="Season 2", ordinal="1"),
+            LibraryEntry("two", "Episode two", series="Alpha", season="Season 1", ordinal="2"),
+        )
+        self.controller.state = replace(self.controller.state, entries=entries)
+        self.window._poll()
+        pane = self.window.library
+        pane.token.setText(token_fixture())
+        pane._check_visible(True)
+        pane.search.setText("Episode ten")
+        for i in range(pane.table.topLevelItemCount()):
+            pane.table.topLevelItem(i).setExpanded(False)
+        pane._backup()
+        self.assertEqual(self.controller.calls[-1][1][1], ["two", "ten", "next", "z"])
         self.assertEqual(self.controller.state.entries, entries)
 
     def test_group_download_status_precedes_verification_but_failure_still_wins(self):

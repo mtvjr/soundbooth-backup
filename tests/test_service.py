@@ -269,6 +269,22 @@ class ServiceTests(unittest.TestCase):
                 on_progress=observer,
             ).run(entries or self.entries, resume)
 
+    def test_transfers_follow_submitted_book_order_even_when_saved_jobs_have_another_order(self):
+        with Store(self.root).lock() as store:
+            run_id = store.create_run(
+                [],
+                {"options": self.options.to_dict(), "entries": [entry.to_dict() for entry in self.entries]},
+            )
+            with Ledger(store.db_path) as ledger:
+                for entry in self.entries:
+                    ledger.add(run_id, entry.id, Kind.FETCH)
+            store.set_run_status(run_id, "Resumable")
+        report = self.run_backup(list(reversed(self.entries)), resume=run_id)
+        self.assertFalse(report.failures)
+        books = [url.split("/")[0] for url, _ in self.provider.client.calls]
+        self.assertEqual(set(books), {"b1", "b2"})
+        self.assertEqual(books, sorted(books, key={"b2": 0, "b1": 1}.get))
+
     def test_source_duration_compiles_actual_timing_and_survives_reuse_and_offline_build(self):
         book = self.books[0]
         book = replace(book, chapters=(replace(book.chapters[0], duration_seconds=3.3), book.chapters[1]))

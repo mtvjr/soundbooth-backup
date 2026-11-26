@@ -103,6 +103,11 @@ class MainWindow(QMainWindow):
         self.progress.setAccessibleName("Tasks completed")
         self.progress_label = QLabel("Ready")
         self.progress_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.rate_label = QLabel()
+        self.rate_label.setAccessibleName("Download rate")
+        self.rate_label.setToolTip("Recent transfer rate")
+        self.rate_label.hide()
+        footer.addWidget(self.rate_label)
         footer.addWidget(self.progress_label)
         footer.addWidget(self.progress)
         self.cancel_button = QPushButton("Cancel")
@@ -151,6 +156,11 @@ class MainWindow(QMainWindow):
         if self._local_root is None:
             self._load_local_library()
         state = self.controller.snapshot()
+        rate = state.download_rate
+        self.rate_label.setVisible(rate > 0)
+        self.rate_label.setText(
+            f"{rate / 1024**2:.1f} MiB/s" if rate >= 1024**2 else f"{rate / 1024:.0f} KiB/s"
+        )
         if state.message or state.phase:
             status = state.message or state.phase
         else:

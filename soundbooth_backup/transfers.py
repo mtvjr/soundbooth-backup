@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from itertools import count
 import threading
 from collections.abc import Callable
+from collections import deque
+import time
 
 from .errors import Cancelled
 
@@ -16,6 +18,22 @@ class TransferQueue:
         self._owner: int | None = None
         self.last_start: float | None = None
         self.last_interval = 0.0
+        self._bytes: deque[tuple[float, int]] = deque()
+
+    def record_bytes(self, size: int):
+        now = time.monotonic()
+        with self._condition:
+            self._bytes.append((now, size))
+            while self._bytes and self._bytes[0][0] < now - 3:
+                self._bytes.popleft()
+
+    def download_rate(self) -> float:
+        now = time.monotonic()
+        with self._condition:
+            if self._owner is None or not self._bytes or now - self._bytes[-1][0] > 1.5:
+                return 0.0
+            recent = [(stamp, size) for stamp, size in self._bytes if stamp >= now - 3]
+            return sum(size for _, size in recent) / max(1.0, now - recent[0][0]) if recent else 0.0
 
     def wake(self):
         with self._condition:

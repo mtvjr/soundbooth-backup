@@ -292,12 +292,21 @@ class LibraryPane(QWidget):
     def _checked_ids(self, *, downloaded: bool | None = None):
         state = self.controller.snapshot()
         available = {row.entry.id for row in state.local_backups if row.audiobook}
-        return [
-            entry.id
-            for entry in state.entries
-            if entry.id in self._selected_ids
-            and (downloaded is None or (entry.id in available) == downloaded)
-        ]
+        ordered = []
+        for i in range(self.table.topLevelItemCount()):
+            group = self.table.topLevelItem(i)
+            if group is None:
+                continue
+            for j in range(group.childCount()):
+                item = group.child(j)
+                if item is None:
+                    continue
+                book_id = item.data(0, Qt.ItemDataRole.UserRole)
+                if book_id in self._selected_ids and (
+                    downloaded is None or (book_id in available) == downloaded
+                ):
+                    ordered.append(book_id)
+        return ordered
 
     def _backup_ids(self):
         local = {row.entry.id: row for row in self.controller.snapshot().local_backups}
@@ -505,8 +514,8 @@ class LibraryPane(QWidget):
                 authors.setdefault(key, set()).add(entry.author.strip())
                 episodes.setdefault(key, []).append(entry.ordinal)
                 if key not in groups:
-                    label = entry.season or "Unspecified season"
-                    context = " — ".join(filter(None, (entry.series, label)))
+                    label = " — ".join(filter(None, (entry.series, entry.season or "Unspecified season")))
+                    context = label
                     group = QTreeWidgetItem([label, entry.series])
                     font = group.font(0)
                     font.setBold(True)
@@ -552,7 +561,7 @@ class LibraryPane(QWidget):
                 group.setData(
                     0,
                     Qt.ItemDataRole.AccessibleTextRole,
-                    ", ".join(filter(None, (key[0], group.text(0), label))),
+                    ", ".join(filter(None, (key[0], key[1] or "Unspecified season", label))),
                 )
                 episode_label = episode_ranges(episodes[key])
                 self._set_series_details(group, series_details(key[1], episode_label, group=True))

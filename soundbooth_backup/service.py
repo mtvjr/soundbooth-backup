@@ -430,11 +430,26 @@ class BackupService:
     def _admit_ready(self, session: RunSession) -> bool:
         running_lanes = {running.lane for running in session.active.values()}
         ready = session.ledger.ready(session.id)
-        # Finish ready outputs before new verification; retain age order within each stage.
-        ready.sort(key=lambda j: STAGES[j.kind].scheduling_priority)
+        order = {book_id: i for i, book_id in enumerate(session.contexts)}
+        # Retain output-finalization priority, then follow the submitted book order.
+        # Stable sorting preserves chapter order within a book.
+        ready.sort(key=lambda j: (STAGES[j.kind].scheduling_priority, order[j.book_id]))
+        transfer_kinds = (Kind.FETCH, Kind.DOWNLOAD, Kind.COVER_DOWNLOAD)
+        first_transfer = min(
+            (
+                order[j.book_id]
+                for j in session.ledger.jobs(session.id)
+                if j.kind in transfer_kinds
+                and j.state in ("pending", "running")
+                and not session.contexts[j.book_id].error
+            ),
+            default=len(order),
+        )
         admitted = False
         if not self.cancel.is_set():
             for job in ready:
+                if job.kind in (Kind.DOWNLOAD, Kind.COVER_DOWNLOAD) and order[job.book_id] > first_transfer:
+                    continue
                 context = session.contexts[job.book_id]
                 if context.error or job.id in session.deferred_capacity:
                     continue
