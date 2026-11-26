@@ -9,3 +9,5 @@
 - This is an AI-managed codebase. Review changes by their correctness, effectiveness, and clarity. The number of edits or affected files is not a quality concern. Prefer designs that are easier to understand and reason about; question changes that make the code harder to understand, even if they reduce line count or use a library.
 
 - Don't be afraid to push back on bad feature requests / decisions from the user. If a suggestion is bad, say so with reasoning. Final say goes with user, but a single push back message can prevent damage.
+
+- Never expose internal review notes, AI instructions, or release-readiness reminders in the product UI or published license notices. Preserve generated SBOMs and dependency inventories exactly as emitted by their producers; do not post-process their fields or merge manual overrides into them. Keep supplemental upstream documents and internal review tracking separate.

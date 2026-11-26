@@ -29,7 +29,7 @@ The library tree groups books by series and season, sorted alphabetically by sho
 
 Titles show authors underneath; the Series cells show season/episode details. Group titles include the series and season; their second line lists the authors. Duration and File Size follow Series. Missing values show an em dash; partially known group durations retain their lower-bound marker. The selected count sits next to the batch actions and includes a hidden count when filtering hides selected books. Overall progress reads “3 of 8 tasks” without repeating the remaining count.
 
-The sidebar uses selectable label-and-value rows in Information, Description, Chapters, and Identifiers sections. All metadata shares one scroll area, without nested text editors or a Details toggle. Open audiobook stays fixed beneath the scrolling content. **Activity…**, next to Backup settings in the bottom status row, opens a separate modeless log window. Failures remain visible in the main status area and mark the Activity button. Activity follows new messages only when already at the bottom without a text selection; reading older messages preserves the current position and selection. Both windows remain single instances, remember size and position in app preferences, and can close independently without stopping backups. They use standard Qt controls and remain keyboard accessible.
+The sidebar uses selectable label-and-value rows in Information, Description, Chapters, and Identifiers sections. All metadata shares one scroll area, without nested text editors or a Details toggle. Open audiobook stays fixed beneath the scrolling content. **Help → View Logs** opens a separate modeless log window. Failures remain visible in the main status area. The log follows new messages only when already at the bottom without a text selection; reading older messages preserves the current position and selection. Both windows remain single instances, remember size and position in app preferences, and can close independently without stopping backups. They use standard Qt controls and remain keyboard accessible.
 
 Drag any column boundary or the divider beside the details sidebar to adjust widths; column widths are remembered. Hover over a cell to read its full text. Season rows list the distinct authors in that group. Metadata, ordered chapter lists, and covers are scanned automatically after the library loads, without selecting a row or starting a backup. Saved previews live under `.soundbooth/previews/<book-id>/`; downloaded-book metadata and disk caches are read before missing details are fetched. The in-memory cache is bounded to 16 books / 32 MiB, with the highlighted book retained. Restarting the application reuses previews from disk.
 
@@ -267,3 +267,19 @@ uv run --locked soundbooth-backup reset-recovery --root /path/to/downloads --dis
 ```
 
 This abandons unfinished runs and releases cleanup protection. It does not delete completed audiobooks.
+
+## Third-party notices
+
+Choose **Help → Third-party notices…** for a searchable native window with Component and Version columns, upstream links, and full license/notice text. It reads offline resources and does not inspect the user's Python installation or fetch web pages. [Combined notices](soundbooth_backup/third_party/THIRD_PARTY_NOTICES.txt) are available separately.
+
+For maintainers, regenerate or validate with:
+
+```sh
+uv run --locked --extra gui --group attributions tools/collect_attributions.py
+uv run --locked --extra gui --group attributions tools/collect_attributions.py --check
+uv run --locked --extra gui --group attributions tools/collect_attributions.py --validate
+```
+
+`python-licenses.json` is saved byte-for-byte from `pip-licenses`; its records are never rewritten or merged with manual metadata. Runtime dependencies are selected as inputs to the producer, including transitive dependencies and GUI extras, with installed versions checked against `uv.lock`. The integrity manifest and human-readable notices are separate derived views. Supplemental upstream documents and their provenance are recorded in `tools/attributions/sources.json`; they cannot override producer inventory fields. License texts retain their original contents.
+
+Internal release review tracking lives only in `tools/attributions/review.json` and is not shipped or shown in the app or notices. `--release-check` checks that tracking separately. Packaging remains a separate step. Attribution does not choose the application's own license or replace applicable license obligations.

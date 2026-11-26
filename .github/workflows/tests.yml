@@ -31,17 +31,19 @@ jobs:
       - name: Check dependency lock and install application
         run: |
           uv lock --check
-          uv sync --locked --extra gui
+          uv sync --locked --extra gui --group attributions
           uv pip install ruff mypy types-pywin32
       - name: Check formatting and lint
         run: |
-          uv run --locked --extra gui ruff format --check soundbooth_backup tests
-          uv run --locked --extra gui ruff check --no-cache soundbooth_backup tests
+          uv run --locked --extra gui --group attributions ruff format --check soundbooth_backup tests tools
+          uv run --locked --extra gui --group attributions ruff check --no-cache soundbooth_backup tests tools
       - name: Check application types
-        run: uv run --locked --extra gui mypy --follow-imports=silent soundbooth_backup
+        run: uv run --locked --extra gui --group attributions mypy --follow-imports=silent soundbooth_backup
+      - name: Validate offline third-party notices
+        run: uv run --locked --extra gui --group attributions python tools/collect_attributions.py --validate
       - name: Confirm audio tools
         run: |
           ffmpeg -version
           ffprobe -version
       - name: Run tests
-        run: uv run --locked --extra gui python -m unittest discover -s tests -q
+        run: uv run --locked --extra gui --group attributions python -m unittest discover -s tests -q

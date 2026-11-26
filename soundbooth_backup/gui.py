@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QStandardPaths,
     QByteArray,
 )
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -33,6 +34,7 @@ from .diagnostics import unexpected_failure
 
 from .gui_library import LibraryPane, size_text
 from .gui_windows import ActivityWindow
+from .gui_notices import ThirdPartyNoticesWindow
 
 
 class MainWindow(QMainWindow):
@@ -78,17 +80,24 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.library, 1)
         self.library.root_chosen.connect(self._root_chosen)
         self.activity_dialog = ActivityWindow(self)
-        self.activity_button = QPushButton("Activity…")
-        self.activity_button.setToolTip("Show recent activity.")
-        self.activity_button.clicked.connect(self.activity_dialog.present)
+        self.notices_dialog = ThirdPartyNoticesWindow(self)
+        help_menu = self.menuBar().addMenu("&Help")
+        self.notices_action = QAction("Third-party notices…", self)
+        self.notices_action.setMenuRole(QAction.MenuRole.NoRole)
+        self.notices_action.triggered.connect(self.notices_dialog.present)
+        self.logs_action = QAction("View Logs", self)
+        self.logs_action.setMenuRole(QAction.MenuRole.NoRole)
+        self.logs_action.setToolTip("View recent logs.")
+        self.logs_action.triggered.connect(self.activity_dialog.present)
+        help_menu.addAction(self.logs_action)
+        help_menu.addAction(self.notices_action)
         self.settings_button = QPushButton("Backup settings…")
         self.settings_button.setToolTip("Edit backup settings")
         self.settings_button.clicked.connect(self.library.settings_dialog.present)
-        for window in (self.activity_dialog, self.library.settings_dialog):
+        for window in (self.activity_dialog, self.library.settings_dialog, self.notices_dialog):
             window.geometry_changed.connect(lambda: self.settings_timer.start())
         footer = QHBoxLayout()
         footer.addWidget(self.settings_button)
-        footer.addWidget(self.activity_button)
         footer.addSpacing(12)
         self.status = QLabel("Ready")
         self.status.setAccessibleName("Task status")
@@ -124,13 +133,9 @@ class MainWindow(QMainWindow):
     def _start_action(self):
         self._local_error = ""
 
-    def _show_failure(self, message: str, *, failed: bool = False) -> None:
+    def _show_failure(self, message: str) -> None:
         self.error_label.setText(message.splitlines()[0] if message else "")
         self.error_label.setToolTip(message)
-        self.activity_button.setText("Activity · Errors…" if message or failed else "Activity…")
-        self.activity_button.setToolTip(
-            "View failure details." if message or failed else "Show recent activity."
-        )
 
     def _show_error(self, error):
         if isinstance(error, (BackupError, ValueError, KeyError, OSError)):
@@ -166,10 +171,7 @@ class MainWindow(QMainWindow):
         if not state.busy and not state.error and not state.book_progress and state.preview_message:
             status = state.preview_message
         self.status.setText(status)
-        self._show_failure(
-            state.error or self._local_error,
-            failed=any(row.status == "failed" for row in state.book_progress),
-        )
+        self._show_failure(state.error or self._local_error)
         stopped = (
             {"failed": "Finished with failures", "cancelled": "Cancelled"}.get(state.phase, "")
             if not state.busy
@@ -237,6 +239,7 @@ class MainWindow(QMainWindow):
         self.local_timer.stop()
         self.library.settings_dialog.close()
         self.activity_dialog.close()
+        self.notices_dialog.close()
         self._close_settings()
         self.library.token.clear()
         self.controller.close()
@@ -276,7 +279,11 @@ class MainWindow(QMainWindow):
         )
 
     def _utility_windows(self):
-        return {"settings": self.library.settings_dialog, "activity": self.activity_dialog}
+        return {
+            "settings": self.library.settings_dialog,
+            "activity": self.activity_dialog,
+            "notices": self.notices_dialog,
+        }
 
     def _mark_root_edited(self, *_):
         self._root_touched = True

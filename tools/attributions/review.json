@@ -1,0 +1,8 @@
+{
+  "artifact_reviewed": false,
+  "pending": {
+    "qt": "Reconcile native Qt libraries and their third-party notices with release artifacts.",
+    "pyside6-essentials": "Reconcile embedded component notices with the selected release wheel.",
+    "shiboken6": "Reconcile embedded component notices with the selected release wheel."
+  }
+}

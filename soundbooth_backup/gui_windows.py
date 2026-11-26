@@ -116,7 +116,7 @@ class BackupSettingsWindow(UtilityWindow):
 
 class ActivityWindow(UtilityWindow):
     def __init__(self, parent=None):
-        super().__init__("Activity", parent)
+        super().__init__("Logs", parent)
         layout = QVBoxLayout(self)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)

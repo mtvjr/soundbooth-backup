@@ -102,6 +102,50 @@ class FakeController:
 
 @unittest.skipUnless(QT_AVAILABLE, "Install the optional gui extra to run Qt tests")
 class GuiTests(unittest.TestCase):
+    def test_notices_menu_opens_searchable_offline_native_window(self):
+        from PySide6.QtWidgets import QTableView, QPlainTextEdit
+
+        dialog = self.window.notices_dialog
+        self.assertIsNone(dialog.library)
+        self.window.notices_action.trigger()
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(dialog.isModal())
+        self.assertIsInstance(dialog.components, QTableView)
+        self.assertEqual(dialog.model.horizontalHeaderItem(0).text(), "Component")
+        self.assertEqual(dialog.model.horizontalHeaderItem(1).text(), "Version")
+        self.assertTrue(dialog.components.alternatingRowColors())
+        self.assertFalse(dialog.components.showGrid())
+        self.assertIsInstance(dialog.text, QPlainTextEdit)
+        self.assertTrue(dialog.text.isReadOnly())
+        dialog.search.setText("httpx")
+        self.assertEqual(dialog.proxy.rowCount(), 1)
+        self.assertIn("httpx", dialog.summary.text().lower())
+        dialog.components.setCurrentIndex(dialog.proxy.index(0, 1))
+        self.assertIn("httpx", dialog.summary.text().lower())
+        self.assertIn("Redistribution", dialog.text.toPlainText())
+        dialog.search.setText("no-such-component-fixture")
+        self.assertEqual(dialog.proxy.rowCount(), 0)
+        self.assertEqual(dialog.summary.text(), "No matching components.")
+        self.assertEqual(dialog.text.toPlainText(), "")
+        dialog.close()
+        self.window.notices_action.trigger()
+        self.assertTrue(dialog.isVisible())
+
+    def test_notices_display_upstream_text_as_plain_text_and_use_explicit_links(self):
+        from soundbooth_backup.gui_notices import ThirdPartyNoticesWindow
+        from tests.test_attributions import fixture_library
+        from PySide6.QtCore import QUrl
+
+        with tempfile.TemporaryDirectory() as temporary:
+            dialog = ThirdPartyNoticesWindow(self.window, library=fixture_library(Path(temporary)))
+            dialog.present()
+            self.assertEqual(dialog.summary.textFormat(), Qt.TextFormat.PlainText)
+            self.assertIn("<Component>", dialog.summary.text())
+            self.assertIn("<plain text>", dialog.text.toPlainText())
+            with patch("soundbooth_backup.gui_notices.QDesktopServices.openUrl") as opened:
+                dialog.project.click()
+                opened.assert_called_once_with(QUrl("https://example.org/project"))
+
     def test_draft_folder_disables_file_actions_until_committed(self):
         pane = self.window.library
         pane.token.setText(token_fixture())
@@ -349,8 +393,8 @@ class GuiTests(unittest.TestCase):
         self.assertEqual((dialog.width(), dialog.height()), (650, 330))
         self.controller.state = replace(self.controller.state, busy=True, phase="backing up")
         self.window._poll()
-        self.window.activity_button.click()
-        self.window.activity_button.click()
+        self.window.logs_action.trigger()
+        self.window.logs_action.trigger()
         self.assertTrue(dialog.isVisible())
         self.assertFalse(dialog.isModal())
         dialog.close()
@@ -717,7 +761,7 @@ class GuiTests(unittest.TestCase):
         self.window._poll()
         self.assertEqual(self.window.error_label.text(), "Select an output first")
 
-    def test_activity_disclosure_keeps_failures_visible_without_opening_for_logs(self):
+    def test_help_logs_command_keeps_failures_visible_and_opens_with_keyboard(self):
         from PySide6.QtTest import QTest
 
         self.window.show()
@@ -730,14 +774,27 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.window.error_label.text(), "Backup failed")
         self.assertIn("Useful diagnostic detail", self.window.error_label.toolTip())
         self.assertIn("Useful diagnostic detail", self.window.activity_dialog.log_view.toPlainText())
-        self.assertEqual(self.window.activity_button.text(), "Activity · Errors…")
+        self.assertEqual(self.window.logs_action.text(), "View Logs")
+        from PySide6.QtWidgets import QPushButton
+
+        self.assertFalse(
+            any(
+                button.text().startswith("Activity")
+                for button in self.window.centralWidget().findChildren(QPushButton)
+            )
+        )
         self.assertFalse(self.window.activity_dialog.isVisible())
-        self.window.activity_button.setFocus()
-        QTest.keyClick(self.window.activity_button, Qt.Key.Key_Space)
+        help_menu = next(
+            action.menu() for action in self.window.menuBar().actions() if action.text() == "&Help"
+        )
+        self.assertIn(self.window.logs_action, help_menu.actions())
+        help_menu.popup(self.window.mapToGlobal(self.window.rect().center()))
+        help_menu.setActiveAction(self.window.logs_action)
+        QTest.keyClick(help_menu, Qt.Key.Key_Return)
         self.assertTrue(self.window.activity_dialog.isVisible())
         self.window._start_action()
         self.window._poll()
-        self.assertEqual(self.window.activity_button.text(), "Activity…")
+        self.assertEqual(self.window.logs_action.text(), "View Logs")
         self.assertTrue(self.window.activity_dialog.isVisible())
 
     def test_short_groups_keep_context_and_selected_count_beside_actions(self):
