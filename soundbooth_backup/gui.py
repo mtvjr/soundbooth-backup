@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import APP_NAME, __version__
 from .session import validate_session_token
 from .preferences import PreferencesStore, PreferencesSession, default_download_root
 from .errors import BackupError
@@ -51,7 +52,7 @@ class MainWindow(QMainWindow):
         self._pending_close = False
         self._local_root = None
         self._local_error = ""
-        self.setWindowTitle("Soundbooth Backup")
+        self.setWindowTitle(APP_NAME)
         self.resize(1280, 900)
         self._build()
         self.settings_timer = QTimer(self)
@@ -352,7 +353,7 @@ class MainWindow(QMainWindow):
 
 def create_preferences():
     directory = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation))
-    return PreferencesSession(PreferencesStore(directory / "Soundbooth Backup"))
+    return PreferencesSession(PreferencesStore(directory / APP_NAME))
 
 
 def launch(
@@ -363,6 +364,9 @@ def launch(
 ) -> int:
     from .desktop import DesktopController
 
+    QApplication.setApplicationName(APP_NAME)
+    QApplication.setApplicationDisplayName(APP_NAME)
+    QApplication.setApplicationVersion(__version__)
     existing = QApplication.instance()
     app = existing or QApplication([])
     controller = DesktopController(
