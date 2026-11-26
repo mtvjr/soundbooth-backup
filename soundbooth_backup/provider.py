@@ -14,8 +14,10 @@ import math
 import re
 from urllib.parse import urljoin
 
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
 from .errors import ProviderSchemaChanged, SourceChanged, UnavailableContent
-from .models import Book, Chapter, LibraryEntry, identifier
+from .models import Book, Chapter, Duration, LibraryEntry, NonEmptyText, StableID, Title, identifier
 from .network import NetworkClient, validate_url
 
 ORIGIN = "https://soundbooth.app"
@@ -148,12 +150,12 @@ def parse_library(html: str) -> list[LibraryEntry]:
                     if isinstance(ordinal, float) and not math.isfinite(ordinal):
                         raise ValueError
                     entry = LibraryEntry(
-                        book_id,
-                        title,
-                        _text(resolve(value.get("author")), "author"),
-                        _text(resolve(value.get("seriesName")), "series name"),
-                        _text(resolve(value.get("seasonName")), "season name"),
-                        str(ordinal),
+                        id=book_id,
+                        title=title,
+                        author=_text(resolve(value.get("author")), "author"),
+                        series=_text(resolve(value.get("seriesName")), "series name"),
+                        season=_text(resolve(value.get("seasonName")), "season name"),
+                        ordinal=str(ordinal),
                     )
                 except (ValueError, TypeError):
                     raise ProviderSchemaChanged("Invalid owned library record") from None
@@ -181,6 +183,46 @@ def parse_library(html: str) -> list[LibraryEntry]:
     return list(found.values())
 
 
+class _ProviderRecord(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore", hide_input_in_errors=True)
+
+
+class _Person(_ProviderRecord):
+    name: str | None = None
+
+
+class _Series(_ProviderRecord):
+    name: str | None = ""
+
+
+class _BookMetadata(_ProviderRecord):
+    id: StableID
+    title: Title
+    people: list[_Person] = Field(default_factory=list)
+    cover: object = None
+    author: object = None
+    series: str | _Series | None = None
+    description: str | None = None
+
+
+class _ChapterMetadata(_ProviderRecord):
+    id: StableID
+    name: Title
+    duration: Duration
+    revision: str | None = None
+
+
+class _BookResponse(_ProviderRecord):
+    book: _BookMetadata
+    chapters: list[_ChapterMetadata]
+    streams: dict[str, object] = Field(alias="streamUrls")
+
+
+_OPTIONAL_TEXT = TypeAdapter(str | None, config=_ProviderRecord.model_config)
+_OPTIONAL_COVER = TypeAdapter(NonEmptyText | None, config=_ProviderRecord.model_config)
+_STREAM = TypeAdapter(NonEmptyText, config=_ProviderRecord.model_config)
+
+
 class SoundboothProvider:
     library_completeness = LIBRARY_COMPLETENESS
 
@@ -203,60 +245,41 @@ class SoundboothProvider:
             raise ProviderSchemaChanged("Selected library entry does not match the requested book")
         data = self.client.json(ORIGIN + "/player/api/book/" + book_id)
         try:
-            metadata = data["book"]
-            raw_chapters = data["chapters"]
-            streams = data["streamUrls"]
-            if (
-                not isinstance(metadata, dict)
-                or not isinstance(raw_chapters, list)
-                or not isinstance(streams, dict)
-            ):
-                raise ValueError
-            if metadata.get("id") != book_id:
-                raise ValueError
-            people = metadata.get("people", [])
-            if not isinstance(people, list) or any(not isinstance(p, dict) for p in people):
-                raise ValueError
-            contributors = tuple(_text(p.get("name"), "contributor") for p in people)
-            chapters = []
-            chapter_urls = {}
-            for raw in raw_chapters:
-                if not isinstance(raw, dict):
-                    raise ValueError
-                chapter_id = identifier(raw["id"])
-                duration = raw["duration"]
-                if isinstance(duration, bool) or not isinstance(duration, (int, float)):
-                    raise ValueError
-                revision = raw.get("revision")
-                if revision is not None and not isinstance(revision, str):
-                    raise ValueError
-                chapters.append(
-                    Chapter(chapter_id, _text(raw["name"], "chapter name"), float(duration), revision)
+            response = _BookResponse.model_validate(data)
+            metadata = response.book
+            if metadata.id != book_id:
+                raise ValueError("Provider returned a different book")
+            chapters = tuple(
+                Chapter(
+                    id=raw.id, title=raw.name, duration_seconds=float(raw.duration), revision=raw.revision
                 )
-                location = streams[chapter_id]
-                if not isinstance(location, str) or not location:
-                    raise ValueError
-                chapter_urls[chapter_id] = validate_url(urljoin(ORIGIN, location))
-            cover = metadata.get("cover")
-            if cover is not None and (not isinstance(cover, str) or not cover):
-                raise ValueError
-            cover_url = validate_url(cover) if cover and not no_cover else None
-            title = _text(metadata["title"], "book title")
-            series_value = metadata.get("series")
-            if isinstance(series_value, dict):
-                series_value = series_value.get("name", "")
-            series = _text(series_value, "book series", entry.series if entry else "")
-            author = entry.author if entry and entry.author else _text(metadata.get("author"), "author")
+                for raw in response.chapters
+            )
+            chapter_urls = {
+                chapter.id: validate_url(
+                    urljoin(ORIGIN, _STREAM.validate_python(response.streams[chapter.id]))
+                )
+                for chapter in chapters
+            }
+            cover = None if no_cover else _OPTIONAL_COVER.validate_python(metadata.cover)
+            cover_url = validate_url(cover) if cover else None
+            series_value = metadata.series.name if isinstance(metadata.series, _Series) else metadata.series
+            series = series_value if series_value is not None else entry.series if entry else ""
+            author = (
+                entry.author
+                if entry and entry.author
+                else _OPTIONAL_TEXT.validate_python(metadata.author) or ""
+            )
             book = Book(
-                book_id,
-                title,
-                tuple(chapters),
+                id=book_id,
+                title=metadata.title,
+                chapters=chapters,
                 author=author,
                 series=series,
                 season=entry.season if entry else "",
                 ordinal=entry.ordinal if entry else "",
-                contributors=contributors,
-                description=_text(metadata.get("description"), "description"),
+                contributors=tuple(person.name or "" for person in metadata.people),
+                description=metadata.description or "",
                 cover_required=cover_url is not None,
             )
         except (KeyError, ValueError, TypeError, OverflowError, UnavailableContent):

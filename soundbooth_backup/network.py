@@ -7,7 +7,6 @@ injection uses httpx.BaseTransport (including httpx.MockTransport).
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
-from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import io
@@ -18,10 +17,13 @@ from pathlib import Path
 import tempfile
 import threading
 import time
-from typing import BinaryIO, Callable, Protocol
+from typing import Annotated, BinaryIO, Callable, Protocol
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+from pydantic import Field, FiniteFloat
+
+from .models import DomainValue, PositiveInt
 from .transfers import TransferQueue
 
 from .filesystem import replace_file
@@ -43,27 +45,12 @@ class Clock(Protocol):
     def sleep(self, seconds: float) -> None: ...
 
 
-@dataclass(frozen=True)
-class NetworkSettings:
-    interval: float = 2.0
-    mib_per_second: float = 2.0
-    retries: int = 3
-    max_asset_bytes: int = 2 * 1024**3
-    timeout: float = 10.0
-
-    def __post_init__(self):
-        for value in (self.interval, self.mib_per_second, self.timeout):
-            if not isinstance(value, (int, float)) or not math.isfinite(value):
-                raise ValueError("Network settings must be finite")
-        if self.interval < 0 or self.mib_per_second < 0 or self.timeout <= 0:
-            raise ValueError("Invalid network rate or timeout")
-        if (
-            not isinstance(self.retries, int)
-            or not 0 <= self.retries <= 20
-            or not isinstance(self.max_asset_bytes, int)
-            or self.max_asset_bytes <= 0
-        ):
-            raise ValueError("Invalid network limits")
+class NetworkSettings(DomainValue):
+    interval: Annotated[FiniteFloat, Field(ge=0)] = 2.0
+    mib_per_second: Annotated[FiniteFloat, Field(ge=0)] = 2.0
+    retries: Annotated[int, Field(ge=0, le=20)] = 3
+    max_asset_bytes: PositiveInt = 2 * 1024**3
+    timeout: Annotated[FiniteFloat, Field(gt=0)] = 10.0
 
 
 def validate_url(url: str) -> str:

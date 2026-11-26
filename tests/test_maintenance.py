@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from soundbooth_backup.models import AudioSettings
 from soundbooth_backup.filesystem import write_json
 from soundbooth_backup.inventory import read_inventory
 from soundbooth_backup.maintenance import clear_cache, delete_selected
@@ -17,17 +18,24 @@ class MaintenanceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.entries = [LibraryEntry(key, key.upper(), "Author") for key in ("a", "b")]
+        self.entries = [LibraryEntry(id=key, title=key.upper(), author="Author") for key in ("a", "b")]
 
     def publish(self, store, entry):
-        book = Book(entry.id, entry.title, (Chapter("c", "Scene", 1),), author=entry.author)
-        run = store.create_run([book], {"entries": [entry.to_dict()]})
+        book = Book(
+            id=entry.id,
+            title=entry.title,
+            chapters=(Chapter(id="c", title="Scene", duration_seconds=1),),
+            author=entry.author,
+        )
+        run = store.create_run([book], {"entries": [entry.model_dump(mode="json")]})
         scratch = store.stage(run, book.id) / "source.mp3"
         scratch.write_bytes(b"shared original")
-        asset = store.adopt(scratch, book.id, book.chapters[0], "source", AudioEvidence(48000, "v1"), run)
+        asset = store.adopt(
+            scratch, book.id, book.chapters[0], "source", AudioEvidence(frames=48000, normalization="v1"), run
+        )
         output = store.stage(run, book.id) / "output.m4b"
         output.write_bytes((entry.id + " compiled").encode())
-        path = store.publish(book, [asset], None, output, {}, run, "v1")
+        path = store.publish(book, [asset], None, output, AudioSettings(), run, "v1")
         store.set_run_status(run, "Published")
         PreviewCache(self.root).save(entry, Preview(book, b"important cover"))
         return path, store.visible_audiobook(path), store.asset_path(asset)
@@ -36,7 +44,7 @@ class MaintenanceTests(unittest.TestCase):
         with Store(self.root).lock() as store:
             manifest, audiobook, source = self.publish(store, self.entries[0])
             catalog = store.root / "library.json"
-            write_json(catalog, {"entries": [entry.to_dict() for entry in self.entries]})
+            write_json(catalog, {"entries": [entry.model_dump(mode="json") for entry in self.entries]})
             before = catalog.read_bytes()
             run = store.create_run([], {})
             scratch = store.stage(run, "unfinished")
@@ -52,11 +60,13 @@ class MaintenanceTests(unittest.TestCase):
     def test_clear_cache_retains_shared_chapters_needed_by_unfinished_book(self):
         with Store(self.root).lock() as store:
             _, _, source = self.publish(store, self.entries[0])
-            book = Book("b", "B", (Chapter("c", "Scene", 1),))
-            run = store.create_run([book], {"entries": [self.entries[1].to_dict()]})
+            book = Book(id="b", title="B", chapters=(Chapter(id="c", title="Scene", duration_seconds=1),))
+            run = store.create_run([book], {"entries": [self.entries[1].model_dump(mode="json")]})
             scratch = store.stage(run, "b") / "source.mp3"
             scratch.write_bytes(b"shared original")
-            store.adopt(scratch, "b", book.chapters[0], "source", AudioEvidence(48000, "v1"), run)
+            store.adopt(
+                scratch, "b", book.chapters[0], "source", AudioEvidence(frames=48000, normalization="v1"), run
+            )
             clear_cache(store)
             self.assertTrue(source.exists())
             store.abandon(run)
@@ -68,7 +78,7 @@ class MaintenanceTests(unittest.TestCase):
             first, audio_a, source = self.publish(store, self.entries[0])
             second, audio_b, _ = self.publish(store, self.entries[1])
             catalog = store.root / "library.json"
-            write_json(catalog, {"entries": [entry.to_dict() for entry in self.entries]})
+            write_json(catalog, {"entries": [entry.model_dump(mode="json") for entry in self.entries]})
             before = catalog.read_bytes()
             self.assertEqual(delete_selected(store, self.entries[:1]), 1)
             self.assertFalse(first.exists())

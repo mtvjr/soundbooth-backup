@@ -112,10 +112,14 @@ class AudioTests(unittest.TestCase):
         sources = [self.tone(f"{i}.mp3", *spec) for i, spec in enumerate(specs)]
         evidences = [self.audio.inspect_source(p) for p in sources]
         book = Book(
-            "book",
-            "Book = 雪; # \\ title",
-            tuple(
-                Chapter(f"c{i}", f"Chapter {i} = 雪; # \\ \nsecond line", e.frames / 48000)
+            id="book",
+            title="Book = 雪; # \\ title",
+            chapters=tuple(
+                Chapter(
+                    id=f"c{i}",
+                    title=f"Chapter {i} = 雪; # \\ \nsecond line",
+                    duration_seconds=e.frames / 48000,
+                )
                 for i, e in enumerate(evidences)
             ),
             author="Author 雪",
@@ -172,9 +176,12 @@ class AudioTests(unittest.TestCase):
         ]
         evidence = [self.audio.inspect_source(p) for p in sources]
         book = Book(
-            "tonebook",
-            "Distinct tones",
-            tuple(Chapter(f"c{i}", f"Tone {f}", 0.6) for i, f in enumerate(frequencies)),
+            id="tonebook",
+            title="Distinct tones",
+            chapters=tuple(
+                Chapter(id=f"c{i}", title=f"Tone {f}", duration_seconds=0.6)
+                for i, f in enumerate(frequencies)
+            ),
         )
         output = self.audio.build(book, sources, evidence, None, self.root / "tones.m4b")
         self.audio.validate_m4b(output, book, [e.frames for e in evidence], False)
@@ -229,7 +236,10 @@ class AudioTests(unittest.TestCase):
     def test_changed_evidence_and_validation_rejected(self):
         book, sources, evidence, cover = self.fixture(cover=False)
         output = self.root / "book.m4b"
-        changed = [AudioEvidence(evidence[0].frames + 1, self.audio.normalization), *evidence[1:]]
+        changed = [
+            AudioEvidence(frames=evidence[0].frames + 1, normalization=self.audio.normalization),
+            *evidence[1:],
+        ]
         with self.assertRaises(InvalidMedia):
             self.audio.build(book, sources, changed, cover, output)
         self.assertFalse(output.exists())
@@ -281,7 +291,11 @@ class AudioTests(unittest.TestCase):
     def test_cancelled_build_reaps_and_removes_partial_output(self):
         source = self.tone(duration=0.3)
         evidence = self.audio.inspect_source(source)
-        book = Book("cancel", "Cancelled book", tuple(Chapter(f"c{i}", f"C{i}", 0.3) for i in range(64)))
+        book = Book(
+            id="cancel",
+            title="Cancelled book",
+            chapters=tuple(Chapter(id=f"c{i}", title=f"C{i}", duration_seconds=0.3) for i in range(64)),
+        )
         cancel = threading.Event()
         timer = threading.Timer(0.08, cancel.set)
         timer.start()
@@ -296,7 +310,11 @@ class AudioTests(unittest.TestCase):
         source = self.tone(duration=0.05)
         evidence = self.audio.inspect_source(source)
         count = 64
-        book = Book("many", "Many chapters", tuple(Chapter(f"c{i}", f"章 {i}", 0.05) for i in range(count)))
+        book = Book(
+            id="many",
+            title="Many chapters",
+            chapters=tuple(Chapter(id=f"c{i}", title=f"章 {i}", duration_seconds=0.05) for i in range(count)),
+        )
         output = self.audio.build(book, [source] * count, [evidence] * count, None, self.root / "many.m4b")
         self.audio.validate_m4b(output, book, [evidence.frames] * count, False)
         self.assertEqual(count, len(self.probe(output)["chapters"]))

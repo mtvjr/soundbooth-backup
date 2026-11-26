@@ -1,3 +1,4 @@
+from soundbooth_backup.models import AudioSettings
 from soundbooth_backup.platform import open_writer_lock
 import json
 import os
@@ -25,9 +26,9 @@ class StorageTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.root = self.base / "backup"
-        self.chapter = Chapter("c1", "The beginning", 1.25)
-        self.book = Book("b1", "A book", (self.chapter,), author="An author")
-        self.evidence = AudioEvidence(60000, "normalization-v1")
+        self.chapter = Chapter(id="c1", title="The beginning", duration_seconds=1.25)
+        self.book = Book(id="b1", title="A book", chapters=(self.chapter,), author="An author")
+        self.evidence = AudioEvidence(frames=60000, normalization="normalization-v1")
 
     def source(self, store, run, data=b"original mp3 bytes", chapter=None):
         chapter = chapter or self.chapter
@@ -39,7 +40,13 @@ class StorageTests(unittest.TestCase):
         output = store.stage(run, self.book.id) / "output.m4b"
         output.write_bytes(data)
         return store.publish(
-            self.book, [asset], None, output, {"bitrate_kbps": 192}, run, self.evidence.normalization
+            self.book,
+            [asset],
+            None,
+            output,
+            AudioSettings(bitrate_kbps=192),
+            run,
+            self.evidence.normalization,
         )
 
     def ready(self):
@@ -50,6 +57,30 @@ class StorageTests(unittest.TestCase):
             manifest = self.publish(store, run, asset)
             store.set_run_status(run, "Published")
         return manifest, asset
+
+    def test_manifest_returns_typed_validated_values(self):
+        from soundbooth_backup.models import Asset
+        from soundbooth_backup.records import AudioRecord
+
+        path, _ = self.ready()
+        manifest = read_manifest(path)
+        self.assertIsInstance(manifest.book, Book)
+        self.assertIsInstance(manifest.sources, tuple)
+        self.assertIsInstance(manifest.sources[0], Asset)
+        self.assertIsInstance(manifest.audio, AudioRecord)
+        self.assertIsInstance(manifest.settings, AudioSettings)
+        self.assertEqual(manifest.assets, manifest.sources)
+
+    def test_invalid_evidence_update_cannot_reach_the_database(self):
+        from types import SimpleNamespace
+        from pydantic import ValidationError
+
+        with Store(self.root).lock() as store:
+            run = store.create_run([self.book], {})
+            asset = self.source(store, run)
+            with self.assertRaises(ValidationError):
+                store.update_evidence(asset, SimpleNamespace(frames=-1, normalization="version"))
+            self.assertEqual(store.find_source(self.book.id, self.chapter).frames, asset.frames)
 
     def test_user_files_are_named_verified_independent_copies_with_hidden_metadata(self):
         manifest, _ = self.ready()
@@ -112,7 +143,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(collision.read_bytes(), b"user owned unrelated audio")
 
     def test_unsafe_and_long_descriptive_names_are_safe_on_disk(self):
-        self.book = Book("b1", "../" + "\u2603" * 300, (self.chapter,), author="A/B:C\n")
+        self.book = Book(id="b1", title="../" + "\u2603" * 300, chapters=(self.chapter,), author="A/B:C\n")
         manifest, _ = self.ready()
         with Store(self.root).lock(exclusive=False) as store:
             path = store.visible_audiobook(manifest)
@@ -173,9 +204,9 @@ class StorageTests(unittest.TestCase):
         with Store(self.root).lock() as store:
             run = store.create_run([self.book], {})
             asset = self.source(store, run)
-            renamed = Chapter("c1", "Corrected label", 1.25)
+            renamed = Chapter(id="c1", title="Corrected label", duration_seconds=1.25)
             self.assertEqual(store.find_source("b1", renamed), asset)
-            revised = Chapter("c1", "Corrected label", 1.25, revision="2")
+            revised = Chapter(id="c1", title="Corrected label", duration_seconds=1.25, revision="2")
             self.assertIsNone(store.find_source("b1", revised))
             store.asset_path(asset).write_bytes(b"corruption")
             with self.assertRaises(IntegrityFailure):
@@ -249,17 +280,23 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(store.find_run_source(first, "b1", self.chapter), original)
             self.assertEqual(store.find_run_source(refreshed_run, "b1", self.chapter), refreshed)
             self.assertIsNone(store.find_run_source(first, "other", self.chapter))
-            self.assertIsNone(store.find_run_source(first, "b1", Chapter("other", "Other", 1.0)))
+            self.assertIsNone(
+                store.find_run_source(first, "b1", Chapter(id="other", title="Other", duration_seconds=1.0))
+            )
             reused_run = store.create_run([self.book], {})
             store.capture_source(reused_run, "b1", self.chapter, original)
             self.assertEqual(store.find_run_source(reused_run, "b1", self.chapter), original)
             with self.assertRaises(IntegrityFailure):
                 store.capture_source(first, "b1", self.chapter, refreshed)
             with self.assertRaises(IntegrityFailure):
-                store.capture_source(first, "b1", Chapter("other", "Other", 1.0), original)
+                store.capture_source(
+                    first, "b1", Chapter(id="other", title="Other", duration_seconds=1.0), original
+                )
             with self.assertRaises(IntegrityFailure):
                 self.source(store, first, b"cannot replace frozen capture")
-            updated = store.update_evidence(original, AudioEvidence(60001, "normalization-v2"))
+            updated = store.update_evidence(
+                original, AudioEvidence(frames=60001, normalization="normalization-v2")
+            )
             self.assertEqual(store.find_run_source(first, "b1", self.chapter), updated)
             self.assertEqual(store.find_run_source(reused_run, "b1", self.chapter), updated)
             self.assertEqual(store.find_run_source(refreshed_run, "b1", self.chapter), refreshed)
@@ -287,7 +324,7 @@ class StorageTests(unittest.TestCase):
                 output.write_bytes(b"validated audiobook")
                 output_inode = output.stat().st_ino
                 manifest = store.publish(
-                    self.book, [asset], None, output, {}, run, self.evidence.normalization
+                    self.book, [asset], None, output, AudioSettings(), run, self.evidence.normalization
                 )
                 self.assertFalse(output.exists())
                 installed = manifest.parent / "audiobook.m4b"
@@ -310,7 +347,9 @@ class StorageTests(unittest.TestCase):
             output = store.stage(run, "b1") / "output.m4b"
             os.link(old.parent / "audiobook.m4b", output)
             with self.assertRaises(IntegrityFailure):
-                store.publish(self.book, [asset], None, output, {}, run, self.evidence.normalization)
+                store.publish(
+                    self.book, [asset], None, output, AudioSettings(), run, self.evidence.normalization
+                )
             self.assertEqual(store.current("b1"), old)
 
     def test_publication_recovery_at_every_durable_boundary(self):
@@ -342,7 +381,7 @@ class StorageTests(unittest.TestCase):
                     current = recovered.current(self.book.id)
                     value = verify_files(current)
                     self.assertNotEqual(current, old)
-                    self.assertEqual(value["previous_generation"], old.parent.name)
+                    self.assertEqual(value.previous_generation, old.parent.name)
                     self.assertTrue(old.exists())
                     self.assertEqual(list((Store(root).root / "publications").glob("*.json")), [])
 
@@ -368,7 +407,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(recovered.current("b1"), later)
             self.assertTrue(any("conflict" in warning for warning in recovered.warnings))
             value = read_manifest(later)
-            self.assertEqual(value["previous_generation"], old.parent.name)
+            self.assertEqual(value.previous_generation, old.parent.name)
 
     def test_completed_generation_survives_later_publication_and_shared_read(self):
         with Store(self.root).lock() as store:
@@ -412,7 +451,7 @@ class StorageTests(unittest.TestCase):
 
     def test_completed_generation_uses_current_evidence_after_ledger_loss(self):
         manifest, _ = self.ready()
-        run = read_manifest(manifest)["run_id"]
+        run = read_manifest(manifest).run_id
         (Store(self.root).root / "state.sqlite3").unlink()
         with Store(self.root).lock() as recovered:
             self.assertEqual(recovered.completed_generation(run, "b1"), manifest)
@@ -460,9 +499,9 @@ class StorageTests(unittest.TestCase):
         destination.rename(moved)
         shutil.rmtree(self.root)
         value = verify_files(moved)
-        self.assertEqual(value["representation"], "portable")
-        self.assertEqual(value["sources"][0]["sha256"], asset.sha256)
-        self.assertEqual(resolve_asset(moved, value["sources"][0]).read_bytes(), b"original mp3 bytes")
+        self.assertEqual(value.representation, "portable")
+        self.assertEqual(value.sources[0].sha256, asset.sha256)
+        self.assertEqual(resolve_asset(moved, value.sources[0]).read_bytes(), b"original mp3 bytes")
         self.assertNotIn(str(self.root), (moved / "manifest.json").read_text())
         self.assertNotIn("objects/", (moved / "manifest.json").read_text())
 
@@ -482,7 +521,7 @@ class StorageTests(unittest.TestCase):
         manifest, _ = self.ready()
         (Store(self.root).root / "state.sqlite3").unlink()
         value = verify_files(manifest)
-        self.assertEqual(value["book"]["id"], self.book.id)
+        self.assertEqual(value.book.id, self.book.id)
         with Store(self.root).lock() as recovered:
             self.assertEqual(recovered.current("b1"), manifest)
             self.assertIsNotNone(recovered.find_source("b1", self.chapter))
@@ -577,7 +616,9 @@ class StorageTests(unittest.TestCase):
 
     def test_cleanup_preserves_completed_books_of_resumable_run_until_abandoned(self):
         with Store(self.root).lock() as store:
-            partial_run = store.create_run([self.book, Book("b2", "Pending book", (self.chapter,))], {})
+            partial_run = store.create_run(
+                [self.book, Book(id="b2", title="Pending book", chapters=(self.chapter,))], {}
+            )
             original = self.source(store, partial_run, b"partial run source")
             completed = self.publish(store, partial_run, original)
             store.set_run_status(partial_run, "Resumable")
@@ -605,11 +646,15 @@ class StorageTests(unittest.TestCase):
             pending = store.create_run([], {"selected": ["b1"]})
             store.save_frozen_books(pending, [self.book])
             self.assertEqual(store.cleanup()["assets"], 0)
-            updated = store.update_evidence(asset, AudioEvidence(60001, "normalization-v2"))
+            updated = store.update_evidence(
+                asset, AudioEvidence(frames=60001, normalization="normalization-v2")
+            )
             self.assertEqual(updated.sha256, asset.sha256)
             self.assertEqual(store.find_source("b1", self.chapter).normalization, "normalization-v2")
             with self.assertRaises(IntegrityFailure):
-                store.save_frozen_books(pending, [Book("b1", "Changed frozen title", (self.chapter,))])
+                store.save_frozen_books(
+                    pending, [Book(id="b1", title="Changed frozen title", chapters=(self.chapter,))]
+                )
 
     def test_unknown_objects_are_preserved(self):
         with Store(self.root).lock() as store:

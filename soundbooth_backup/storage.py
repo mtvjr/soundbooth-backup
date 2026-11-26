@@ -3,7 +3,6 @@
 from __future__ import annotations
 from contextlib import contextmanager
 from collections.abc import Iterator
-from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -17,9 +16,9 @@ import uuid
 from pathvalidate import sanitize_filename
 from .platform import hide_directory, lock_fd, open_writer_lock
 from .errors import IntegrityFailure, OwnershipError, StorageFailure
-from .models import Asset, Book, identifier
+from .models import Asset, AudioEvidence, AudioSettings, Book, identifier
 from .layout import BackupLayout
-from .records import Manifest
+from .records import AudioRecord, Manifest, build_fingerprint
 from .stages import Kind, RunStatus
 from .jobs import Ledger
 from .filesystem import (
@@ -35,7 +34,7 @@ from .filesystem import (
     copy_file,
     install_without_replacement,
 )
-from .manifests import read_manifest, verify_files, verify_audiobook, build_fingerprint, managed_root
+from .manifests import read_manifest, verify_files, verify_audiobook, managed_root
 
 
 class Store:
@@ -200,7 +199,7 @@ class Store:
     def create_run(self, books: list[Book], settings: dict) -> str:
         self._require()
         run = uuid.uuid4().hex
-        snapshot = {"books": [b.to_dict() for b in books], "settings": settings}
+        snapshot = {"books": [b.model_dump(mode="json") for b in books], "settings": settings}
         with self.db:
             self.db.execute(
                 "INSERT INTO runs VALUES(?,?,?,?)", (run, "Active", json.dumps(snapshot), time.time())
@@ -230,7 +229,7 @@ class Store:
                     if key not in ("no_cover", "refresh_sources", "replace_backups")
                 }
             settings["entries"] = [entry for entry in entries if entry["id"] in book_ids]
-            books = [Book.from_dict(value) for value in saved["books"] if value["id"] in book_ids]
+            books = [Book.model_validate(value) for value in saved["books"] if value["id"] in book_ids]
             child = self.create_run(books, settings)
             children.append(child)
             with self.db:
@@ -337,11 +336,11 @@ class Store:
             raise StorageFailure("Cannot change an ended run")
         old = {b["id"]: b for b in run["books"]}
         for book in books:
-            if book.id in old and old[book.id] != book.to_dict():
+            if book.id in old and old[book.id] != book.model_dump(mode="json"):
                 raise IntegrityFailure("Cannot modify a frozen book snapshot")
         if not set(old).issubset({b.id for b in books}):
             raise IntegrityFailure("Cannot discard a frozen book snapshot")
-        snapshot = {"books": [b.to_dict() for b in books], "settings": run["settings"]}
+        snapshot = {"books": [b.model_dump(mode="json") for b in books], "settings": run["settings"]}
         with self.db:
             self.db.execute("UPDATE runs SET snapshot=? WHERE id=?", (json.dumps(snapshot), run_id))
             for book in books:
@@ -359,7 +358,7 @@ class Store:
         if run["status"] not in ("Active", "Resumable"):
             raise StorageFailure("Cannot pin assets for an ended run")
         for asset in assets:
-            self.file_checks.check(self.asset_path(asset), asset.to_dict())
+            self.file_checks.check(self.asset_path(asset), asset)
         with self.db:
             self.db.executemany(
                 "INSERT OR IGNORE INTO pins VALUES(?,?)", ((run_id, a.sha256) for a in assets)
@@ -403,7 +402,7 @@ class Store:
                 "SELECT DISTINCT a.sha,a.value FROM assets a JOIN pins p ON p.sha=a.sha WHERE p.run=?",
                 (run_id,),
             ).fetchall()
-        size = sum(Asset.from_dict(json.loads(raw)).size for _, raw in rows)
+        size = sum(Asset.model_validate(json.loads(raw)).size for _, raw in rows)
         pending = run["status"] in ("Active", "Resumable")
         return {
             "age_seconds": max(0.0, time.time() - run["created"]),
@@ -434,10 +433,10 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        asset = Asset.from_dict(json.loads(row["value"]))
+        asset = Asset.model_validate(json.loads(row["value"]))
         if not self.asset_path(asset).exists():
             return None
-        self.file_checks.check(self.asset_path(asset), asset.to_dict())
+        self.file_checks.check(self.asset_path(asset), asset)
         return asset
 
     def find_run_cover(self, run_id, book_id):
@@ -449,10 +448,10 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        asset = Asset.from_dict(json.loads(row["value"]))
+        asset = Asset.model_validate(json.loads(row["value"]))
         if not self.asset_path(asset).exists():
             return None
-        self.file_checks.check(self.asset_path(asset), asset.to_dict())
+        self.file_checks.check(self.asset_path(asset), asset)
         return asset
 
     def find_run_source(self, run_id, book_id, chapter) -> Asset | None:
@@ -465,12 +464,12 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        asset = Asset.from_dict(json.loads(row["value"]))
+        asset = Asset.model_validate(json.loads(row["value"]))
         if asset.kind != "source" or asset.source_key != chapter.source_key:
             raise IntegrityFailure("Captured source association mismatch")
         if not self.asset_path(asset).exists():
             return None
-        self.file_checks.check(self.asset_path(asset), asset.to_dict())
+        self.file_checks.check(self.asset_path(asset), asset)
         return asset
 
     def _record_run_source(self, run_id, book_id, asset):
@@ -482,7 +481,7 @@ class Store:
             raise IntegrityFailure("Cannot replace a captured run source")
         self.db.execute(
             "INSERT OR REPLACE INTO run_sources VALUES(?,?,?,?)",
-            (run_id, book_id, asset.source_key, json.dumps(asset.to_dict())),
+            (run_id, book_id, asset.source_key, json.dumps(asset.model_dump(mode="json"))),
         )
 
     def capture_source(self, run_id, book_id, chapter, asset) -> None:
@@ -494,7 +493,7 @@ class Store:
         identifier(book_id)
         if asset.kind != "source" or asset.source_key != chapter.source_key:
             raise IntegrityFailure("Captured source association mismatch")
-        self.file_checks.check(self.asset_path(asset), asset.to_dict())
+        self.file_checks.check(self.asset_path(asset), asset)
         with self.db:
             self._record_run_source(run_id, book_id, asset)
             self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?)", (run_id, asset.sha256))
@@ -516,13 +515,13 @@ class Store:
         if path.stat().st_nlink != 1:
             raise IntegrityFailure("Adoption candidate must not alias another file")
         asset = Asset(
-            sha,
-            size,
-            f"objects/{sha[:2]}/{sha}",
-            kind,
-            evidence.frames if evidence else None,
-            evidence.normalization if evidence else None,
-            chapter.source_key if chapter else source_key,
+            sha256=sha,
+            size=size,
+            relative_path=f"objects/{sha[:2]}/{sha}",
+            kind=kind,
+            frames=evidence.frames if evidence else None,
+            normalization=evidence.normalization if evidence else None,
+            source_key=chapter.source_key if chapter else source_key,
         )
         if kind == "source" and (chapter is None or evidence is None):
             raise IntegrityFailure("Source adoption requires chapter and decode evidence")
@@ -538,9 +537,9 @@ class Store:
         journal = {
             "id": operation,
             "book": book_id,
-            "chapter": chapter.to_dict() if chapter else None,
+            "chapter": chapter.model_dump(mode="json") if chapter else None,
             "run": run_id,
-            "asset": asset.to_dict(),
+            "asset": asset.model_dump(mode="json"),
             "scratch": path.relative_to(self.root).as_posix(),
         }
         with path.open("r+b") as stream:
@@ -552,16 +551,16 @@ class Store:
         return asset
 
     def _finish_adoption(self, journal):
-        asset = Asset.from_dict(journal["asset"])
+        asset = Asset.model_validate(journal["asset"])
         scratch = safe_path(self.root, journal["scratch"])
         prefix = f"staging/{identifier(journal['run'])}/{identifier(journal['book'])}/"
         if not journal["scratch"].startswith(prefix):
             raise IntegrityFailure("Invalid journal scratch ownership")
         destination = self.asset_path(asset)
         if destination.exists():
-            self.file_checks.check(destination, asset.to_dict())
+            self.file_checks.check(destination, asset)
         elif scratch.exists():
-            self.file_checks.check(scratch, asset.to_dict())
+            self.file_checks.check(scratch, asset)
             ensure_directory(destination.parent)
             # Move exclusively without allocating a second full asset. Journal
             # replay accepts either name if interrupted before the database commit.
@@ -573,12 +572,18 @@ class Store:
         self.fault_hook("adoption_object")
         with self.db:
             self.db.execute(
-                "INSERT OR REPLACE INTO assets VALUES(?,?)", (asset.sha256, json.dumps(asset.to_dict()))
+                "INSERT OR REPLACE INTO assets VALUES(?,?)",
+                (asset.sha256, json.dumps(asset.model_dump(mode="json"))),
             )
             if asset.source_key:
                 self.db.execute(
                     "INSERT OR REPLACE INTO associations VALUES(?,?,?,?)",
-                    (journal["book"], asset.source_key, asset.sha256, json.dumps(asset.to_dict())),
+                    (
+                        journal["book"],
+                        asset.source_key,
+                        asset.sha256,
+                        json.dumps(asset.model_dump(mode="json")),
+                    ),
                 )
             self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?)", (journal["run"], asset.sha256))
             if asset.kind == "source":
@@ -591,20 +596,27 @@ class Store:
                     raise IntegrityFailure("Recovery would replace a frozen run cover")
                 self.db.execute(
                     "INSERT OR IGNORE INTO run_covers VALUES(?,?,?)",
-                    (journal["run"], journal["book"], json.dumps(asset.to_dict())),
+                    (journal["run"], journal["book"], json.dumps(asset.model_dump(mode="json"))),
                 )
         self.fault_hook("adoption_database")
         remove_file(scratch)
         remove_file(self.root / "adoptions" / (identifier(journal["id"]) + ".json"))
         self.fault_hook("adoption_finished")
 
-    def update_evidence(self, asset, evidence):
+    def update_evidence(self, asset: Asset, evidence: AudioEvidence) -> Asset:
         self._require()
-        self.file_checks.check(self.asset_path(asset), asset.to_dict())
-        updated = replace(asset, frames=evidence.frames, normalization=evidence.normalization)
+        self.file_checks.check(self.asset_path(asset), asset)
+        updated = Asset.model_validate(
+            {
+                **asset.model_dump(),
+                "frames": evidence.frames,
+                "normalization": evidence.normalization,
+            }
+        )
         with self.db:
             self.db.execute(
-                "UPDATE assets SET value=? WHERE sha=?", (json.dumps(updated.to_dict()), asset.sha256)
+                "UPDATE assets SET value=? WHERE sha=?",
+                (json.dumps(updated.model_dump(mode="json")), asset.sha256),
             )
             rows = self.db.execute(
                 "SELECT book,source_key,value FROM associations WHERE sha=?", (asset.sha256,)
@@ -658,8 +670,8 @@ class Store:
         self._require()
         saved = self.load_run(run_id)
         frozen = next((value for value in saved["books"] if value["id"] == book.id), None)
-        generation = identifier(manifest["generation_id"])
-        if frozen != book.to_dict() or manifest["book"] != frozen:
+        generation = identifier(manifest.generation_id)
+        if frozen != book.model_dump(mode="json") or manifest.book != book:
             raise IntegrityFailure("Reused generation differs from the frozen book")
         if path != self.generation(book.id, generation) or path != self.current_manifest_path(book.id):
             raise IntegrityFailure("Reused generation is not the current managed backup")
@@ -671,28 +683,28 @@ class Store:
             ).fetchone()
             if prior and prior[0] != generation:
                 raise IntegrityFailure("Run already captured a different completed generation")
-            for record in [*manifest["sources"], *([manifest["cover"]] if manifest["cover"] else [])]:
-                self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?)", (run_id, record["sha256"]))
-                if record["kind"] == "source":
+            for record in manifest.assets:
+                self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?)", (run_id, record.sha256))
+                if record.kind == "source":
                     previous = self.db.execute(
                         "SELECT value FROM run_sources WHERE run=? AND book=? AND source_key=?",
-                        (run_id, book.id, record["source_key"]),
+                        (run_id, book.id, record.source_key),
                     ).fetchone()
-                    if previous and json.loads(previous[0])["sha256"] != record["sha256"]:
+                    if previous and json.loads(previous[0])["sha256"] != record.sha256:
                         raise IntegrityFailure("Completed generation differs from this run's captured source")
                     self.db.execute(
                         "INSERT OR REPLACE INTO run_sources VALUES(?,?,?,?)",
-                        (run_id, book.id, record["source_key"], json.dumps(record)),
+                        (run_id, book.id, record.source_key, record.model_dump_json()),
                     )
                 else:
                     previous = self.db.execute(
                         "SELECT value FROM run_covers WHERE run=? AND book=?", (run_id, book.id)
                     ).fetchone()
-                    if previous and json.loads(previous[0])["sha256"] != record["sha256"]:
+                    if previous and json.loads(previous[0])["sha256"] != record.sha256:
                         raise IntegrityFailure("Completed generation differs from this run's captured cover")
                     self.db.execute(
                         "INSERT OR REPLACE INTO run_covers VALUES(?,?,?)",
-                        (run_id, book.id, json.dumps(record)),
+                        (run_id, book.id, record.model_dump_json()),
                     )
             self.db.execute(
                 "INSERT OR REPLACE INTO run_generations VALUES(?,?,?)", (run_id, book.id, generation)
@@ -711,12 +723,12 @@ class Store:
                 "SELECT value FROM run_covers WHERE run=? AND book=?", (run_id, book_id)
             ).fetchone()
         if any(
-            record["source_key"] in captured and captured[record["source_key"]] != record["sha256"]
-            for record in manifest["sources"]
+            record.source_key in captured and captured[record.source_key] != record.sha256
+            for record in manifest.sources
         ):
             return False
         return not cover or (
-            manifest["cover"] is not None and json.loads(cover[0])["sha256"] == manifest["cover"]["sha256"]
+            manifest.cover is not None and json.loads(cover[0])["sha256"] == manifest.cover.sha256
         )
 
     def completed_generation(self, run_id, book_id) -> Path | None:
@@ -747,7 +759,7 @@ class Store:
                     raise IntegrityFailure("Publication completion identity mismatch")
                 candidates.add(identifier(generation_id))
         current = self.current(book_id)
-        if current is not None and read_manifest(current)["run_id"] == run_id:
+        if current is not None and read_manifest(current).run_id == run_id:
             candidates.add(current.parent.name)
         if len(candidates) > 1:
             raise IntegrityFailure("Multiple completed generations for one run and book")
@@ -755,7 +767,7 @@ class Store:
             return None
         path = self.generation(book_id, candidates.pop())
         manifest = self.verify_audiobook(path)
-        if manifest["book"]["id"] != book_id or (manifest["run_id"] != run_id and not reuse):
+        if manifest.book.id != book_id or (manifest.run_id != run_id and not reuse):
             raise IntegrityFailure("Completed generation does not match run and book")
         return path
 
@@ -765,7 +777,7 @@ class Store:
         sources: list[Asset],
         cover: Asset | None,
         output: Path,
-        settings: dict,
+        settings: AudioSettings,
         run_id: str,
         normalization: str,
         *,
@@ -776,19 +788,6 @@ class Store:
         for pending in (self.root / "publications").glob("*.json"):
             if json.loads(pending.read_text("utf-8"))["book"] == book.id:
                 raise StorageFailure("Book has an unfinished publication; reconcile first")
-        if len(sources) != len(book.chapters):
-            raise IntegrityFailure("Cannot publish incomplete sources")
-        for chapter, asset in zip(book.chapters, sources, strict=True):
-            if (
-                asset.source_key != chapter.source_key
-                or asset.normalization != normalization
-                or not asset.frames
-            ):
-                raise IntegrityFailure("Source association or normalization evidence mismatch")
-        for asset in [*sources, *([cover] if cover else [])]:
-            self.file_checks.check(self.asset_path(asset), asset.to_dict())
-        if book.cover_required and cover is None:
-            raise IntegrityFailure("Cannot publish without required artwork")
         output = Path(output).absolute()
         try:
             rel = output.relative_to(self.stage(run_id, book.id))
@@ -803,6 +802,26 @@ class Store:
         generation = uuid.uuid4().hex
         previous = self.current(book.id)
         previous_id = previous.parent.name if previous else None
+        try:
+            manifest = Manifest(
+                schema=1,
+                representation="managed",
+                book=book,
+                sources=tuple(sources),
+                cover=cover,
+                audio=AudioRecord(sha256=sha, size=size),
+                settings=settings,
+                normalization=normalization,
+                tools=tool_versions or {},
+                generation_id=generation,
+                run_id=run_id,
+                previous_generation=previous_id,
+                build_fingerprint=build_fingerprint(book, sources, cover, settings, normalization),
+            )
+        except ValueError as exc:
+            raise IntegrityFailure("Cannot publish invalid audiobook metadata") from exc
+        for asset in manifest.assets:
+            self.file_checks.check(self.asset_path(asset), asset)
         staging = self.stage(run_id, book.id) / ("generation-" + generation)
         ensure_directory(staging)
         # Consume the owned candidate, preserving its allocation and keeping
@@ -811,22 +830,7 @@ class Store:
         install_without_replacement(output, staging / "audiobook.m4b")
         sync_directory(staging)
         sync_directory(output.parent)
-        manifest = {
-            "schema": 1,
-            "representation": "managed",
-            "book": book.to_dict(),
-            "sources": [a.to_dict() for a in sources],
-            "cover": cover.to_dict() if cover else None,
-            "audio": {"path": "audiobook.m4b", "sha256": sha, "size": size},
-            "settings": settings,
-            "normalization": normalization,
-            "tools": tool_versions or {},
-            "generation_id": generation,
-            "run_id": run_id,
-            "previous_generation": previous_id,
-        }
-        manifest["build_fingerprint"] = build_fingerprint(manifest)
-        write_json(staging / "manifest.json", manifest)
+        write_json(staging / "manifest.json", manifest.model_dump(mode="json", by_alias=True))
         sync_directory(staging)
         intent = {
             "id": generation,
@@ -867,7 +871,8 @@ class Store:
         self.fault_hook("publication_installed")
         with self.db:
             self.db.execute(
-                "INSERT OR REPLACE INTO generations VALUES(?,?,?)", (book, generation, json.dumps(manifest))
+                "INSERT OR REPLACE INTO generations VALUES(?,?,?)",
+                (book, generation, manifest.model_dump_json(by_alias=True)),
             )
             self.db.execute(
                 "INSERT OR REPLACE INTO publication_intents VALUES(?,?,?)",
@@ -901,20 +906,16 @@ class Store:
         manifest = read_manifest(path)
         if managed_root(path, manifest) != self.root:
             raise IntegrityFailure("Cannot expose a generation from another backup")
-        record = manifest["audio"]
-        source = path.parent / record["path"]
+        record = manifest.audio
+        source = path.parent / record.path
         self.file_checks.check(source, record)
         index_path = safe_path(self.root, "downloads.json")
         links = json.loads(index_path.read_text("utf-8")) if index_path.exists() else {}
-        book_id = manifest["book"]["id"]
+        book_id = manifest.book.id
         prior = links.get(book_id, {})
 
         def matches(candidate):
-            if (
-                candidate.is_symlink()
-                or not candidate.is_file()
-                or candidate.stat().st_size != record["size"]
-            ):
+            if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size != record.size:
                 return False
             try:
                 self.file_checks.check(candidate, record)
@@ -923,7 +924,7 @@ class Store:
                 return False
 
         target = None
-        if prior.get("sha256") == record["sha256"] and prior.get("filename"):
+        if prior.get("sha256") == record.sha256 and prior.get("filename"):
             candidate = safe_path(self.download_root, prior["filename"])
             if candidate.parent != self.download_root:
                 raise IntegrityFailure("Invalid visible audiobook filename")
@@ -937,8 +938,8 @@ class Store:
                     target = candidate
                     break
         if target is None:
-            book = manifest["book"]
-            name = unicodedata.normalize("NFC", f"{book['author'] or 'Unknown author'} - {book['title']}")
+            book = manifest.book
+            name = unicodedata.normalize("NFC", f"{book.author or 'Unknown author'} - {book.title}")
             # Leave room for the extension and a collision suffix.
             name = sanitize_filename(
                 name.strip(" ."),
@@ -955,7 +956,7 @@ class Store:
                 target = safe_path(self.download_root, f"{name} [{book_id[:12]}-{number}].m4b")
             candidate = self.visible_copy_directory / "audiobook.tmp"
             remove_file(candidate)
-            if shutil.disk_usage(self.download_root).free < record["size"]:
+            if shutil.disk_usage(self.download_root).free < record.size:
                 raise StorageFailure(
                     "Not enough free space for the visible audiobook copy; retry after freeing space"
                 )
@@ -973,9 +974,9 @@ class Store:
             self.fault_hook("visible_file_installed")
         links[book_id] = {
             "filename": target.name,
-            "generation_id": manifest["generation_id"],
-            "sha256": record["sha256"],
-            "size": record["size"],
+            "generation_id": manifest.generation_id,
+            "sha256": record.sha256,
+            "size": record.size,
         }
         write_json(index_path, links)
         return target
@@ -985,13 +986,13 @@ class Store:
         self._require(False)
         manifest = read_manifest(path)
         links = json.loads((self.root / "downloads.json").read_text("utf-8"))
-        record = links[manifest["book"]["id"]]
-        if record["generation_id"] != manifest["generation_id"]:
+        record = links[manifest.book.id]
+        if record["generation_id"] != manifest.generation_id:
             raise IntegrityFailure("Visible audiobook belongs to a different generation")
         target = safe_path(self.download_root, record["filename"])
         if target.parent != self.download_root:
             raise IntegrityFailure("Invalid visible audiobook filename")
-        self.file_checks.check(target, manifest["audio"])
+        self.file_checks.check(target, manifest.audio)
         return target
 
     def reconcile(self):
@@ -1020,7 +1021,7 @@ class Store:
                     for key in ("id", "book", "run"):
                         identifier(value[key])
                     if directory == "adoptions":
-                        Asset.from_dict(value["asset"])
+                        Asset.model_validate(value["asset"])
                 except (ValueError, TypeError, KeyError, UnicodeError):
                     target = self.root / "quarantine" / (uuid.uuid4().hex + "-" + path.name)
                     os.rename(path, target)
@@ -1035,20 +1036,20 @@ class Store:
                 finish(value)
         for path in sorted((self.root / "books").glob("*/generations/*/manifest.json")):
             manifest = self.verify_audiobook(path)
-            book = manifest["book"]["id"]
+            book = manifest.book.id
             with self.db:
                 self.db.execute(
                     "INSERT OR IGNORE INTO generations VALUES(?,?,?)",
-                    (book, manifest["generation_id"], json.dumps(manifest)),
+                    (book, manifest.generation_id, manifest.model_dump_json(by_alias=True)),
                 )
-                for record in [*manifest["sources"], *([manifest["cover"]] if manifest["cover"] else [])]:
+                for record in manifest.assets:
                     self.db.execute(
-                        "INSERT OR IGNORE INTO assets VALUES(?,?)", (record["sha256"], json.dumps(record))
+                        "INSERT OR IGNORE INTO assets VALUES(?,?)", (record.sha256, record.model_dump_json())
                     )
-                    if record["source_key"]:
+                    if record.source_key:
                         self.db.execute(
                             "INSERT OR IGNORE INTO associations VALUES(?,?,?,?)",
-                            (book, record["source_key"], record["sha256"], json.dumps(record)),
+                            (book, record.source_key, record.sha256, record.model_dump_json()),
                         )
         # A missing CURRENT must never be guessed from generation timestamps.
         for bookdir in (self.root / "books").iterdir():
@@ -1165,16 +1166,16 @@ class Store:
             current = self.current(bookdir.name)
             if current:
                 value = read_manifest(current)
-                retained.add((bookdir.name, value["generation_id"]))
-                if value["previous_generation"]:
-                    self.verify_audiobook(self.generation(bookdir.name, value["previous_generation"]))
-                    retained.add((bookdir.name, identifier(value["previous_generation"])))
+                retained.add((bookdir.name, value.generation_id))
+                if value.previous_generation:
+                    self.verify_audiobook(self.generation(bookdir.name, value.previous_generation))
+                    retained.add((bookdir.name, identifier(value.previous_generation)))
             for path in (bookdir / "generations").glob("*/manifest.json"):
                 value = self.verify_audiobook(path)
-                if (bookdir.name, value["generation_id"]) in retained:
-                    referenced.update(a["sha256"] for a in value["sources"])
-                    if value["cover"]:
-                        referenced.add(value["cover"]["sha256"])
+                if (bookdir.name, value.generation_id) in retained:
+                    referenced.update(a.sha256 for a in value.sources)
+                    if value.cover:
+                        referenced.add(value.cover.sha256)
                 else:
                     remove_generations.append(path.parent)
         pending = self.db.execute(

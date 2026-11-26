@@ -20,7 +20,7 @@ class CliTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.entries = [LibraryEntry(f"b{i}", f"Title {i} 雪") for i in range(1, 6)]
+        self.entries = [LibraryEntry(id=f"b{i}", title=f"Title {i} 雪") for i in range(1, 6)]
 
     def test_selection_is_deduplicated_bounded_and_pinned_to_catalog_order(self):
         self.assertEqual(cli.selection_indices(" 3-5,1,3 ", 5), [0, 2, 3, 4])

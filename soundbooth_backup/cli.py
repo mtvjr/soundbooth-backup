@@ -55,7 +55,7 @@ def save_catalog(path: Path, entries: list[LibraryEntry]):
         "schema": 1,
         "provider": "soundbooth",
         "completeness": "unknown",
-        "entries": [e.to_dict() for e in entries],
+        "entries": [e.model_dump(mode="json") for e in entries],
     }
     payload["fingerprint"] = fingerprint(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,10 +280,10 @@ def _run(args, cancel: threading.Event) -> int:
             return 0
     if args.command in ("library", "backup", "resume"):
         settings = NetworkSettings(
-            args.request_interval,
-            args.mib_per_second,
-            args.retries,
-            getattr(args, "max_asset_mib", 2048) * 1024**2,
+            interval=args.request_interval,
+            mib_per_second=args.mib_per_second,
+            retries=args.retries,
+            max_asset_bytes=getattr(args, "max_asset_mib", 2048) * 1024**2,
         )
         with NetworkClient(_token(args.clipboard), settings, cancel=cancel) as client:
             provider = SoundboothProvider(client)
@@ -294,7 +294,9 @@ def _run(args, cancel: threading.Event) -> int:
                     save_catalog(args.save, entries)
                     print(f"Pinned catalog saved to {args.save}")
                 return 0
-            audio_tools = AudioTools(args.ffmpeg, args.ffprobe, AudioSettings(args.bitrate), cancel)
+            audio_tools = AudioTools(
+                args.ffmpeg, args.ffprobe, AudioSettings(bitrate_kbps=args.bitrate), cancel
+            )
             store = Store(args.root)
             with store.lock():
                 for warning in store.warnings:
@@ -305,10 +307,10 @@ def _run(args, cancel: threading.Event) -> int:
                     options = Options.from_dict(saved["settings"]["options"])
                     # Capture policy is frozen; transport retry/rate settings can be made more conservative.
                     client.settings = NetworkSettings(
-                        args.request_interval,
-                        args.mib_per_second,
-                        args.retries,
-                        options.budget.max_asset_bytes,
+                        interval=args.request_interval,
+                        mib_per_second=args.mib_per_second,
+                        retries=args.retries,
+                        max_asset_bytes=options.budget.max_asset_bytes,
                     )
                 else:
                     options = _options(args)
@@ -348,7 +350,7 @@ def _run(args, cancel: threading.Event) -> int:
             manifest = verify_completed_audiobook(
                 path, AudioTools(args.ffmpeg, args.ffprobe, cancel=cancel), cancel=cancel
             )
-        print(f"Verified: {manifest['book']['title']}")
+        print(f"Verified: {manifest.book.title}")
         return 0
     if args.command == "build":
         path = _manifest(args.source)

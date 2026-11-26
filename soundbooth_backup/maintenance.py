@@ -6,7 +6,7 @@ import shutil
 from .errors import StorageFailure
 from .filesystem import remove_file, safe_path, write_json
 from .manifests import read_manifest, resolve_asset
-from .models import Book, identifier
+from .models import identifier
 from .previews import Preview, PreviewCache
 
 
@@ -67,7 +67,7 @@ def reclaim_originals(store, book_id: str) -> int:
             )
     candidates: set[str] = set()
     for path in (store.root / "books" / identifier(book_id)).glob("generations/*/manifest.json"):
-        candidates.update(record["sha256"] for record in read_manifest(path)["sources"])
+        candidates.update(record.sha256 for record in read_manifest(path).sources)
     count = 0
     for sha in candidates - protected:
         path = safe_path(store.root, f"objects/{sha[:2]}/{sha}")
@@ -93,18 +93,16 @@ def delete_selected(store, entries, *, preserve_run: str | None = None) -> int:
         if current:
             manifest = read_manifest(current)
             if PreviewCache(store.download_root).read(entry) is None:
-                cover = manifest["cover"]
+                cover = manifest.cover
                 artwork = resolve_asset(current, cover).read_bytes() if cover else b""
-                PreviewCache(store.download_root).save(
-                    entry, Preview(Book.from_dict(manifest["book"]), artwork)
-                )
+                PreviewCache(store.download_root).save(entry, Preview(manifest.book, artwork))
             remove_file(store.visible_audiobook(current))
         directory = safe_path(store.root, f"books/{entry.id}")
         for path in directory.glob("generations/*/manifest.json"):
             value = read_manifest(path)
-            candidates.update(record["sha256"] for record in value["sources"])
-            if value["cover"]:
-                candidates.add(value["cover"]["sha256"])
+            candidates.update(record.sha256 for record in value.sources)
+            if value.cover:
+                candidates.add(value.cover.sha256)
         if directory.exists():
             shutil.rmtree(directory)
     with store.db:
@@ -147,9 +145,9 @@ def delete_selected(store, entries, *, preserve_run: str | None = None) -> int:
             )
         for path in (store.root / "books").glob("*/generations/*/manifest.json"):
             value = read_manifest(path)
-            referenced.update(record["sha256"] for record in value["sources"])
-            if value["cover"]:
-                referenced.add(value["cover"]["sha256"])
+            referenced.update(record.sha256 for record in value.sources)
+            if value.cover:
+                referenced.add(value.cover.sha256)
         for sha in candidates - referenced:
             remove_file(safe_path(store.root, f"objects/{sha[:2]}/{sha}"))
             store.db.execute("DELETE FROM pins WHERE sha=?", (sha,))

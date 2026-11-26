@@ -50,11 +50,11 @@ FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
 class DurationPolicyTests(unittest.TestCase):
     def test_warning_and_failure_boundaries_for_shorter_and_longer_sources(self):
-        chapter = Chapter("c", "Scene 1", 100.0)
+        chapter = Chapter(id="c", title="Scene 1", duration_seconds=100.0)
         for direction in (-1, 1):
             for difference in (0, 2 * 48000, 2 * 48000 + 1, 60 * 48000 - 1, 60 * 48000, 61 * 48000):
                 with self.subTest(direction=direction, difference=difference):
-                    evidence = AudioEvidence(100 * 48000 + direction * difference, "v1")
+                    evidence = AudioEvidence(frames=100 * 48000 + direction * difference, normalization="v1")
                     if difference >= 60 * 48000:
                         with self.assertRaisesRegex(InvalidMedia, "60s failure limit"):
                             validate_source_duration(chapter, evidence)
@@ -119,7 +119,7 @@ class FakeProvider:
         self.fetches.append(book_id)
         book = self.books[book_id]
         if no_cover:
-            book = replace(book, cover_required=False)
+            book = book.model_copy(update={"cover_required": False})
         return RemoteBook(
             book,
             {c.id: f"{book.id}/{c.id}" for c in book.chapters},
@@ -225,9 +225,12 @@ class ServiceTests(unittest.TestCase):
         self.root = self.base / "root"
         self.books = [
             Book(
-                f"b{i}",
-                f"Book {i} 雪",
-                (Chapter("c1", "Opening", 0.3), Chapter("c2", "Finale", 0.3)),
+                id=f"b{i}",
+                title=f"Book {i} 雪",
+                chapters=(
+                    Chapter(id="c1", title="Opening", duration_seconds=0.3),
+                    Chapter(id="c2", title="Finale", duration_seconds=0.3),
+                ),
                 author="An author",
                 series="A series",
                 contributors=("A narrator",),
@@ -241,7 +244,7 @@ class ServiceTests(unittest.TestCase):
         }
         payloads.update({f"{b.id}/cover": self.cover_bytes for b in self.books})
         self.provider = FakeProvider(self.books, payloads)
-        self.entries = [LibraryEntry(b.id, b.title) for b in self.books]
+        self.entries = [LibraryEntry(id=b.id, title=b.title) for b in self.books]
         self.audio = ObservedAudio()
         self.options = Options(
             budget=BudgetSettings(
@@ -275,7 +278,10 @@ class ServiceTests(unittest.TestCase):
         with Store(self.root).lock() as store:
             run_id = store.create_run(
                 [],
-                {"options": self.options.to_dict(), "entries": [entry.to_dict() for entry in self.entries]},
+                {
+                    "options": self.options.to_dict(),
+                    "entries": [entry.model_dump(mode="json") for entry in self.entries],
+                },
             )
             with Ledger(store.db_path) as ledger:
                 for entry in self.entries:
@@ -289,7 +295,11 @@ class ServiceTests(unittest.TestCase):
 
     def test_source_duration_compiles_actual_timing_and_survives_reuse_and_offline_build(self):
         book = self.books[0]
-        book = replace(book, chapters=(replace(book.chapters[0], duration_seconds=3.3), book.chapters[1]))
+        book = book.model_copy(
+            update={
+                "chapters": (book.chapters[0].model_copy(update={"duration_seconds": 3.3}), book.chapters[1])
+            }
+        )
         self.provider.books[book.id] = book
         messages = []
         report = self.run_backup(self.entries[:1], messages=messages)
@@ -314,11 +324,11 @@ class ServiceTests(unittest.TestCase):
                 check=True,
             ).stdout
         )
-        measured = manifest["sources"][0]["frames"] / 48000
+        measured = manifest.sources[0].frames / 48000
         self.assertAlmostEqual(float(probe["chapters"][0]["end_time"]), measured, places=3)
         self.assertAlmostEqual(float(probe["chapters"][1]["start_time"]), measured, places=3)
         self.assertLess(float(probe["format"]["duration"]), 1)
-        self.assertEqual(manifest["book"]["chapters"][0]["duration_seconds"], 3.3)
+        self.assertEqual(manifest.book.chapters[0].duration_seconds, 3.3)
         again = []
         with patch.object(self.audio, "build", side_effect=AssertionError("Reuse the completed M4B")):
             reused = self.run_backup(self.entries[:1], messages=again)
@@ -333,8 +343,10 @@ class ServiceTests(unittest.TestCase):
 
     def test_one_minute_duration_difference_fails_before_encoding(self):
         book = self.books[0]
-        self.provider.books[book.id] = replace(
-            book, chapters=(replace(book.chapters[0], duration_seconds=60.3), book.chapters[1])
+        self.provider.books[book.id] = book.model_copy(
+            update={
+                "chapters": (book.chapters[0].model_copy(update={"duration_seconds": 60.3}), book.chapters[1])
+            }
         )
         with patch.object(self.audio, "build", side_effect=AssertionError("Invalid input must not encode")):
             report = self.run_backup(self.entries[:1])
@@ -377,12 +389,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.provider.client.maximum_active, 1)
         for path in report.outputs:
             manifest = verify_backup(path, self.audio)
-            self.assertEqual(manifest["book"]["description"], "Saved description")
-            self.assertEqual(manifest["book"]["contributors"], ["A narrator"])
-            self.assertIsNotNone(manifest["cover"])
-            for index, source in enumerate(manifest["sources"]):
+            self.assertEqual(manifest.book.description, "Saved description")
+            self.assertEqual(manifest.book.contributors, ("A narrator",))
+            self.assertIsNotNone(manifest.cover)
+            for index, source in enumerate(manifest.sources):
                 self.assertEqual(resolve_asset(path, source).read_bytes(), self.source_bytes[index])
-                self.assertGreater(source["frames"], 0)
+                self.assertGreater(source.frames, 0)
         self.assertTrue(
             any(
                 max(start, vstart) < min(end, vend)
@@ -409,7 +421,7 @@ class ServiceTests(unittest.TestCase):
         shutil.rmtree(self.root)
         self.assertFalse(self.root.exists())
         manifest = verify_backup(moved / "manifest.json", self.audio)
-        self.assertEqual(manifest["representation"], "portable")
+        self.assertEqual(manifest.representation, "portable")
         # Neither operation can accidentally fall back to the provider or a prior job database.
         with patch.object(FakeProvider, "book", side_effect=AssertionError("offline must not log in")):
             with Store(self.base / "new-root").lock() as destination:
@@ -417,12 +429,10 @@ class ServiceTests(unittest.TestCase):
                     destination, moved / "manifest.json", self.audio, self.options, progress=lambda _: None
                 )
             verified = verify_backup(rebuilt, self.audio)
-        self.assertEqual(
-            [a["sha256"] for a in verified["sources"]], [a["sha256"] for a in manifest["sources"]]
-        )
+        self.assertEqual([a.sha256 for a in verified.sources], [a.sha256 for a in manifest.sources])
 
-        self.assertEqual(verified["book"], manifest["book"])
-        self.assertEqual(verified["cover"]["sha256"], manifest["cover"]["sha256"])
+        self.assertEqual(verified.book, manifest.book)
+        self.assertEqual(verified.cover.sha256, manifest.cover.sha256)
 
     def test_new_run_reuses_verified_completed_generation_without_download_or_encoding(self):
         first = self.run_backup(self.entries[:1])
@@ -478,7 +488,7 @@ class ServiceTests(unittest.TestCase):
         with Store(self.root).lock() as store:
             visible = store.visible_audiobook(old)
             catalog = store.root / "library.json"
-            write_json(catalog, {"entries": [entry.to_dict() for entry in self.entries]})
+            write_json(catalog, {"entries": [entry.model_dump(mode="json") for entry in self.entries]})
         catalog_bytes = catalog.read_bytes()
         PreviewCache(self.root).save(self.entries[0], Preview(self.books[0], self.cover_bytes))
         original_book = self.provider.book
@@ -528,7 +538,7 @@ class ServiceTests(unittest.TestCase):
             finished = self.run_backup(self.entries[:1], resume=first.run_id)
         self.assertFalse(finished.failures)
         result = verify_backup(finished.outputs[0], self.audio)
-        self.assertIsNone(result["cover"])
+        self.assertIsNone(result.cover)
         self.assertTrue(other.exists())
         self.assertEqual(catalog.read_bytes(), catalog_bytes)
 
@@ -536,7 +546,7 @@ class ServiceTests(unittest.TestCase):
         first = self.run_backup(self.entries[:1])
         self.assertFalse(first.failures)
         manifest = read_manifest(first.outputs[0])
-        for source in manifest["sources"]:
+        for source in manifest.sources:
             resolve_asset(first.outputs[0], source).unlink()
         progress = []
         with (
@@ -584,7 +594,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(store.load_run(remaining["id"])["status"], "Resumable")
         rest = self.run_backup(self.entries[1:], resume=remaining["id"])
         self.assertFalse(rest.failures)
-        self.assertEqual(verify_backup(rest.outputs[0], self.audio)["book"]["id"], "b2")
+        self.assertEqual(verify_backup(rest.outputs[0], self.audio).book.id, "b2")
 
     def test_splitting_checked_work_preserves_unchecked_cleanup_failure(self):
         from soundbooth_backup.inventory import read_inventory
@@ -615,7 +625,9 @@ class ServiceTests(unittest.TestCase):
 
         self.keep_originals = False
         with Store(self.root).lock() as store:
-            other_run = store.create_run([], {"entries": [LibraryEntry("other", "Other").to_dict()]})
+            other_run = store.create_run(
+                [], {"entries": [LibraryEntry(id="other", title="Other").model_dump(mode="json")]}
+            )
             other = store.stage(other_run, "other") / "chapter.partial"
             other.write_bytes(b"unfinished unrelated book")
         snapshots = []
@@ -624,9 +636,9 @@ class ServiceTests(unittest.TestCase):
         manifest = verify_completed_audiobook(first.outputs[0], self.audio)
         self.assertTrue(any("cleanup" in row.active_steps for rows in snapshots for row in rows))
         self.assertTrue(other.exists())
-        self.assertTrue(resolve_asset(first.outputs[0], manifest["cover"]).exists())
+        self.assertTrue(resolve_asset(first.outputs[0], manifest.cover).exists())
         self.assertTrue(
-            all(not resolve_asset(first.outputs[0], source).exists() for source in manifest["sources"])
+            all(not resolve_asset(first.outputs[0], source).exists() for source in manifest.sources)
         )
         with Store(self.root).lock() as store:
             self.assertTrue(store.visible_audiobook(first.outputs[0]).exists())
@@ -684,8 +696,8 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(report.failures)
         self.assertEqual(len(copied), 1)
         manifest = verify_backup(report.outputs[0], self.audio)
-        self.assertIn("ffmpeg", manifest["tools"])
-        self.assertIn("ffprobe", manifest["tools"])
+        self.assertIn("ffmpeg", manifest.tools)
+        self.assertIn("ffprobe", manifest.tools)
 
     def test_new_run_reuse_persists_across_interrupted_reuse_and_resume(self):
         first = self.run_backup(self.entries[:1])
@@ -708,7 +720,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_changed_metadata_encoding_or_explicit_refresh_rebuild_completed_books(self):
         self.run_backup(self.entries[:1])
-        self.provider.books["b1"] = replace(self.books[0], description="Updated description")
+        self.provider.books["b1"] = self.books[0].model_copy(update={"description": "Updated description"})
         with patch.object(self.audio, "build", wraps=self.audio.build) as encode:
             updated = self.run_backup(self.entries[:1])
             self.assertFalse(updated.failures)
@@ -717,7 +729,7 @@ class ServiceTests(unittest.TestCase):
             refreshed = self.run_backup(self.entries[:1], options=replace(self.options, refresh_sources=True))
             self.assertFalse(refreshed.failures)
             encode.assert_called_once()
-        options = replace(self.options, audio=replace(self.options.audio, bitrate_kbps=128))
+        options = replace(self.options, audio=self.options.audio.model_copy(update={"bitrate_kbps": 128}))
         with patch.object(self.audio, "build", wraps=self.audio.build) as encode:
             changed = self.run_backup(self.entries[:1], options=options)
             self.assertFalse(changed.failures)
@@ -728,7 +740,7 @@ class ServiceTests(unittest.TestCase):
         report = self.run_backup()
         self.assertEqual(set(report.failures), {"b1"})
         self.assertEqual(len(report.outputs), 1)
-        self.assertEqual(verify_backup(report.outputs[0], self.audio)["book"]["id"], "b2")
+        self.assertEqual(verify_backup(report.outputs[0], self.audio).book.id, "b2")
 
     def test_task_failures_finish_other_books_and_leave_no_running_or_pending_jobs(self):
         original_build = self.audio.build
@@ -748,9 +760,13 @@ class ServiceTests(unittest.TestCase):
                 elif stage == "verify":
                     for book_id in failed_ids:
                         book = self.provider.books[book_id]
-                        self.provider.books[book_id] = replace(
-                            book,
-                            chapters=(replace(book.chapters[0], duration_seconds=60.3), book.chapters[1]),
+                        self.provider.books[book_id] = book.model_copy(
+                            update={
+                                "chapters": (
+                                    book.chapters[0].model_copy(update={"duration_seconds": 60.3}),
+                                    book.chapters[1],
+                                )
+                            }
                         )
 
                 def build(book, *args, _stage=stage, _failed_ids=frozenset(failed_ids), **kwargs):
@@ -825,7 +841,7 @@ class ServiceTests(unittest.TestCase):
         report = self.run_backup(self.entries[:1])
         bundle = export_bundle(report.outputs[0], self.base / "portable")
         verified = verify_backup(bundle, self.audio)
-        source = resolve_asset(bundle, verified["sources"][0])
+        source = resolve_asset(bundle, verified.sources[0])
         before = source.read_bytes()
 
         def verify_then_mutate(path, audio):
@@ -893,7 +909,7 @@ class ServiceTests(unittest.TestCase):
             self.assertIsNotNone(result)
             for relative_path, inode in before.items():
                 self.assertEqual((Store(root).root / relative_path).stat().st_ino, inode)
-        self.assertEqual(verify_backup(result, self.audio)["book"], self.books[0].to_dict())
+        self.assertEqual(verify_backup(result, self.audio).book, self.books[0])
 
     def test_resume_skips_published_book_and_reuses_completed_source_and_frozen_cover(self):
         class FailSecondBuild(ObservedAudio):
@@ -936,8 +952,8 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(store.current("b1"), published, "Resume must not republish a completed title")
             second_path = store.current("b2")
             second = verify_backup(second_path, self.audio)
-        self.assertEqual(second["cover"]["sha256"], captured_cover.sha256)
-        self.assertEqual(resolve_asset(second_path, second["cover"]).read_bytes()[:2], b"\xff\xd8")
+        self.assertEqual(second.cover.sha256, captured_cover.sha256)
+        self.assertEqual(resolve_asset(second_path, second.cover).read_bytes()[:2], b"\xff\xd8")
         self.assertEqual(len(list((Store(self.root).root / "books/b1/generations").iterdir())), 1)
 
     def test_refresh_run_resume_reuses_its_captures_after_interleaved_newer_same_id_backup(self):
@@ -965,7 +981,7 @@ class ServiceTests(unittest.TestCase):
         later = self.run_backup(self.entries[:1], options=refresh)
         self.assertFalse(later.failures)
         self.assertEqual(
-            [a["sha256"] for a in verify_backup(later.outputs[0], self.audio)["sources"]],
+            [a.sha256 for a in verify_backup(later.outputs[0], self.audio).sources],
             list(reversed(original_hashes)),
         )
         before_calls = list(self.provider.client.calls)
@@ -977,7 +993,7 @@ class ServiceTests(unittest.TestCase):
             "Resuming --refresh-sources must reuse that run's already verified captures",
         )
         self.assertEqual(
-            [a["sha256"] for a in verify_backup(resumed.outputs[0], self.audio)["sources"]], original_hashes
+            [a.sha256 for a in verify_backup(resumed.outputs[0], self.audio).sources], original_hashes
         )
         self.assertTrue(later.outputs[0].exists())
 
@@ -1025,13 +1041,13 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(len(store.list_runs()), 1)
         self.assertEqual(original.read_bytes(), before)
         self.assertEqual(len(list((Store(root).root / "books/b1/generations").iterdir())), 1)
-        self.assertEqual(verify_backup(original, self.audio)["book"], self.books[0].to_dict())
+        self.assertEqual(verify_backup(original, self.audio).book, self.books[0])
 
     def test_corrupted_original_fails_full_archive_verification_but_not_finished_audiobook_reuse(self):
         report = self.run_backup(self.entries[:1])
         path = report.outputs[0]
         manifest = verify_backup(path, self.audio)
-        source = resolve_asset(path, manifest["sources"][0])
+        source = resolve_asset(path, manifest.sources[0])
         original = source.read_bytes()
         source.write_bytes(original[:-1] + bytes((original[-1] ^ 1,)))
         with self.assertRaises(IntegrityFailure):
@@ -1043,7 +1059,9 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.provider.client.calls, calls)
 
     def test_capacity_blocked_exits_with_resumable_report(self):
-        impossible = replace(self.options, budget=replace(self.options.budget, safety_bytes=10**30))
+        impossible = replace(
+            self.options, budget=self.options.budget.model_copy(update={"safety_bytes": 10**30})
+        )
         started = time.monotonic()
         report = self.run_backup(options=impossible)
         self.assertLess(time.monotonic() - started, 5)
@@ -1125,13 +1143,13 @@ class ServiceTests(unittest.TestCase):
         with patch.object(BackupService, "_execute", new=stop_check):
             stopped = self.run_backup(self.entries[:1])
         self.assertTrue(stopped.failures)
-        self.provider.books["b1"] = replace(self.books[0], description="New upstream metadata")
+        self.provider.books["b1"] = self.books[0].model_copy(update={"description": "New upstream metadata"})
         updated = self.run_backup(self.entries[:1], options=replace(self.options, refresh_sources=True))
         self.assertFalse(updated.failures)
         resumed = self.run_backup(self.entries[:1], resume=stopped.run_id)
         self.assertFalse(resumed.failures)
         self.assertEqual(
-            verify_backup(resumed.outputs[0], self.audio)["book"]["description"], self.books[0].description
+            verify_backup(resumed.outputs[0], self.audio).book.description, self.books[0].description
         )
 
 
@@ -1162,8 +1180,17 @@ class BuildMonitorTests(unittest.TestCase):
         resources.status.side_effect = capacity_changed
         store = MagicMock()
         store.asset_path.return_value = Path("unused-source.mp3")
-        book = Book("book", "Book", (Chapter("c1", "Chapter", 0.1),))
-        source = Asset("a" * 64, 10, "unused-source.mp3", "source", 4800, "normalization")
+        book = Book(
+            id="book", title="Book", chapters=(Chapter(id="c1", title="Chapter", duration_seconds=0.1),)
+        )
+        source = Asset(
+            sha256="a" * 64,
+            size=10,
+            relative_path="unused-source.mp3",
+            kind="source",
+            frames=4800,
+            normalization="normalization",
+        )
         with self.assertRaises(BlockedCapacity) as caught:
             _build_with_monitor(
                 audio, book, [source], None, Path("unused-output.m4b"), Options(), resources, store

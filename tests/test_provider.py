@@ -67,6 +67,28 @@ class FakeClient:
 
 
 class ProviderTests(unittest.TestCase):
+    def test_unused_api_fields_do_not_block_a_selected_book(self):
+        data = payload()
+        data["streamUrls"]["unused"] = None
+        data["book"]["author"] = {"name": "Unused author object"}
+        data["book"]["cover"] = {"unused": "artwork"}
+        selected = LibraryEntry(id="b1", title="Example", author="Selected author")
+        remote = SoundboothProvider(FakeClient(data)).book("b1", entry=selected, no_cover=True)
+        self.assertEqual(remote.book.author, "Selected author")
+        self.assertFalse(remote.book.cover_required)
+        self.assertEqual(set(remote.chapter_urls), {"c1", "c2"})
+
+    def test_used_api_fields_are_still_validated(self):
+        for location in (None, "", {"bad": "location"}):
+            data = payload()
+            data["streamUrls"]["c1"] = location
+            with self.subTest(location=location), self.assertRaises(ProviderSchemaChanged):
+                SoundboothProvider(FakeClient(data)).book("b1")
+        data = payload()
+        data["book"]["author"] = {"name": "Not a text author"}
+        with self.assertRaises(ProviderSchemaChanged):
+            SoundboothProvider(FakeClient(data)).book("b1")
+
     def test_split_records_unicode_order_dedup_and_no_catalog(self):
         data = html(
             [
@@ -88,7 +110,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual([e.id for e in entries], ["b2", "b1"])
         self.assertEqual(entries[1].title, "Héllo")
         self.assertEqual(entries[1].ordinal, "1")
-        self.assertNotIn("purchasedAt", entries[1].to_dict())
+        self.assertNotIn("purchasedAt", entries[1].model_dump(mode="json"))
         self.assertEqual(LIBRARY_COMPLETENESS, "unknown")
 
     def test_every_chunk_split_position(self):
@@ -150,23 +172,23 @@ class ProviderTests(unittest.TestCase):
     def test_book_separates_transient_sources_from_snapshot(self):
         client = FakeClient(payload())
         provider = SoundboothProvider(client)
-        remote = provider.book("b1", LibraryEntry("b1", "Selected", author="Author"))
+        remote = provider.book("b1", LibraryEntry(id="b1", title="Selected", author="Author"))
         self.assertEqual(client.urls, ["https://soundbooth.app/player/api/book/b1"])
         self.assertEqual(remote.book.author, "Author")
         self.assertEqual(remote.book.contributors, ("Narrator",))
         self.assertEqual(
             remote.chapter_urls["c1"], "https://soundbooth.app/player/api/stream/c1?quality=192k"
         )
-        saved = json.dumps(remote.book.to_dict())
+        saved = json.dumps(remote.book.model_dump(mode="json"))
         for sensitive in ("signature", "listeningPosition", "streamUrls", "initial", "https:"):
             self.assertNotIn(sensitive, saved)
         self.assertTrue(remote.book.cover_required)
 
     def test_book_captures_season_and_sequence_from_selection(self):
-        entry = LibraryEntry("b1", "Selected", series="Series", season="Season 3", ordinal="2")
+        entry = LibraryEntry(id="b1", title="Selected", series="Series", season="Season 3", ordinal="2")
         book = SoundboothProvider(FakeClient(payload())).book("b1", entry).book
         self.assertEqual(book.series_label, "Series - Season 3")
-        self.assertEqual(Book.from_dict(book.to_dict()), book)
+        self.assertEqual(Book.model_validate(book.model_dump(mode="json")), book)
         self.assertEqual(book.ordinal, "2")
 
     def test_no_cover_preserves_explicit_policy(self):
@@ -178,9 +200,11 @@ class ProviderTests(unittest.TestCase):
         data = payload()
         data["book"]["author"] = "Metadata author"
         provider = SoundboothProvider(FakeClient(data))
-        self.assertEqual(provider.book("b1", LibraryEntry("b1", "b1")).book.author, "Metadata author")
         self.assertEqual(
-            provider.book("b1", LibraryEntry("b1", "Selected", author="Library author")).book.author,
+            provider.book("b1", LibraryEntry(id="b1", title="b1")).book.author, "Metadata author"
+        )
+        self.assertEqual(
+            provider.book("b1", LibraryEntry(id="b1", title="Selected", author="Library author")).book.author,
             "Library author",
         )
 
@@ -251,24 +275,24 @@ class ProviderTests(unittest.TestCase):
     def test_saved_descriptive_models_reject_wrong_scalar_types(self):
         for key in ("author", "series", "season", "ordinal"):
             with self.assertRaises(ValueError):
-                LibraryEntry("b1", "Title", **{key: {"private": "bad"}})
-        valid = SoundboothProvider(FakeClient(payload())).book("b1").book.to_dict()
+                LibraryEntry(id="b1", title="Title", **{key: {"private": "bad"}})
+        valid = SoundboothProvider(FakeClient(payload())).book("b1").book.model_dump(mode="json")
         for key, wrong in (
             ("contributors", "characters are not people"),
             ("cover_required", "false"),
             ("chapters", "not a list"),
         ):
             with self.assertRaises(ValueError):
-                Book.from_dict({**valid, key: wrong})
+                Book.model_validate({**valid, key: wrong})
         for duration in (True, "2", None):
             with self.assertRaises(ValueError):
-                Chapter("c", "Title", duration)
+                Chapter(id="c", title="Title", duration_seconds=duration)
         with self.assertRaises(ValueError):
-            Chapter("c", "Title", 2, {"unexpected": "revision"})
+            Chapter(id="c", title="Title", duration_seconds=2, revision={"unexpected": "revision"})
         with self.assertRaises(ValueError):
-            AudioEvidence(True, "version")
+            AudioEvidence(frames=True, normalization="version")
         with self.assertRaises(ValueError):
-            AudioSettings(192.5)
+            AudioSettings(bitrate_kbps=192.5)
 
 
 if __name__ == "__main__":

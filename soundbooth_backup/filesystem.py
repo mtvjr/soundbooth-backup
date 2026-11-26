@@ -1,8 +1,7 @@
 """Durable file operations and ownership-scoped checksum evidence."""
 
 from __future__ import annotations
-from collections.abc import Mapping
-from typing import Any
+from typing import Protocol
 import ctypes
 import hashlib
 import json
@@ -84,8 +83,16 @@ def hash_file(path: Path) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
-def check_file(path, record):
-    if hash_file(path) != (record["sha256"], record["size"]):
+class ChecksumEvidence(Protocol):
+    @property
+    def sha256(self) -> str: ...
+
+    @property
+    def size(self) -> int: ...
+
+
+def check_file(path, record: ChecksumEvidence):
+    if hash_file(path) != (record.sha256, record.size):
         raise IntegrityFailure("Backup checksum or size mismatch")
 
 
@@ -104,7 +111,7 @@ class FileChecks:
         with self._lock:
             self._checked.clear()
 
-    def check(self, path: Path, record: Mapping[str, Any]):
+    def check(self, path: Path, record: ChecksumEvidence):
         with self._lock:
             if path.is_symlink() or not path.is_file():
                 raise IntegrityFailure("Required backup file is missing or unsafe")
@@ -112,7 +119,7 @@ class FileChecks:
             stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             prior = self._checked.get(path)
             digest = prior[1] if prior and prior[0] == stamp else hash_file(path)
-            if digest != (record["sha256"], record["size"]):
+            if digest != (record.sha256, record.size):
                 raise IntegrityFailure("Backup checksum or size mismatch")
             self._checked[path] = (stamp, digest)
 

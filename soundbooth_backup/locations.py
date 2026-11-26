@@ -15,7 +15,7 @@ def manifest_path(path: Path) -> Path:
 def manifest_ownership(path: Path, owned_root: Path | None = None):
     path = manifest_path(path)
     manifest = read_manifest(path)
-    if manifest["representation"] == "portable":
+    if manifest.representation == "portable":
         return nullcontext()
     layout = BackupLayout.from_manifest(path)
     if owned_root and layout.storage_root.resolve() == owned_root.resolve():

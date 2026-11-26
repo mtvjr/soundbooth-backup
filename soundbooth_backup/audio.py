@@ -379,7 +379,7 @@ class AudioTools:
         if len(audio) != 1 or audio[0].get("codec_name") != "mp3":
             raise InvalidMedia("Source must contain one MP3 audio stream")
         frames = self._frames(Path(path), cancel)
-        return AudioEvidence(frames, self.normalization)
+        return AudioEvidence(frames=frames, normalization=self.normalization)
 
     @staticmethod
     def _destination(destination: Path, sources: list[Path], suffix: str):

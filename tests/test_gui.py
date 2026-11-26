@@ -33,8 +33,12 @@ class FakeController:
             phase="idle",
             message="Ready",
             entries=(
-                LibraryEntry("a", "Alpha", "Author", "Series", "Season 1", "1"),
-                LibraryEntry("b", "Beta", "Author", "Series", "Season 1", "2"),
+                LibraryEntry(
+                    id="a", title="Alpha", author="Author", series="Series", season="Season 1", ordinal="1"
+                ),
+                LibraryEntry(
+                    id="b", title="Beta", author="Author", series="Series", season="Season 1", ordinal="2"
+                ),
             ),
             outputs=(),
             logs=(),
@@ -160,14 +164,16 @@ class GuiTests(unittest.TestCase):
         from soundbooth_backup.desktop import DesktopController
 
         entries = (
-            LibraryEntry("a", "First purchase", series="Series", season="Season 1"),
-            LibraryEntry("b", "Second purchase", series="Series", season="Season 2"),
+            LibraryEntry(id="a", title="First purchase", series="Series", season="Season 1"),
+            LibraryEntry(id="b", title="Second purchase", series="Series", season="Season 2"),
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".soundbooth").mkdir()
             (root / ".soundbooth/library.json").write_text(
-                json.dumps({"entries": [e.to_dict() for e in entries], "session_fingerprint": "a" * 64})
+                json.dumps(
+                    {"entries": [e.model_dump(mode="json") for e in entries], "session_fingerprint": "a" * 64}
+                )
             )
             controller = DesktopController(root)
             with patch("soundbooth_backup.desktop.NetworkClient", side_effect=AssertionError("No network")):
@@ -416,7 +422,8 @@ class GuiTests(unittest.TestCase):
     def test_same_size_library_change_replaces_old_rows_and_selection(self):
         self.window.library._check_visible(True)
         self.controller.state = replace(
-            self.controller.state, entries=(LibraryEntry("c", "Gamma"), LibraryEntry("d", "Delta"))
+            self.controller.state,
+            entries=(LibraryEntry(id="c", title="Gamma"), LibraryEntry(id="d", title="Delta")),
         )
         self.window._poll()
         self.assertEqual(self.window.library.table.topLevelItem(0).child(0).text(0), "Gamma")
@@ -438,9 +445,9 @@ class GuiTests(unittest.TestCase):
             self.controller.state,
             entries=(
                 *self.controller.state.entries,
-                LibraryEntry("c", "Gamma", series="Other series", season="Season 1"),
-                LibraryEntry("d", "Delta", series="Series", season="Season 2"),
-                LibraryEntry("e", "Epsilon", series="Series"),
+                LibraryEntry(id="c", title="Gamma", series="Other series", season="Season 1"),
+                LibraryEntry(id="d", title="Delta", series="Series", season="Season 2"),
+                LibraryEntry(id="e", title="Epsilon", series="Series"),
             ),
         )
         self.window._poll()
@@ -823,9 +830,9 @@ class GuiTests(unittest.TestCase):
         self.controller.state = replace(
             self.controller.state,
             entries=(
-                LibraryEntry("a", "A", "Author 2", "Series", "Season 1"),
-                LibraryEntry("b", "B", "Author 1", "Series", "Season 1"),
-                LibraryEntry("c", "C", "Author 2", "Series", "Season 1"),
+                LibraryEntry(id="a", title="A", author="Author 2", series="Series", season="Season 1"),
+                LibraryEntry(id="b", title="B", author="Author 1", series="Series", season="Season 1"),
+                LibraryEntry(id="c", title="C", author="Author 2", series="Series", season="Season 1"),
             ),
         )
         self.window._poll()
@@ -866,7 +873,7 @@ class GuiTests(unittest.TestCase):
         self.controller.state = replace(
             self.controller.state,
             entries=tuple(
-                LibraryEntry(str(i), f"Book {i}", series="Series", season="Season 1", ordinal=value)
+                LibraryEntry(id=str(i), title=f"Book {i}", series="Series", season="Season 1", ordinal=value)
                 for i, value in enumerate(ordinals)
             ),
         )
@@ -1042,9 +1049,9 @@ class GuiTests(unittest.TestCase):
         self.window._poll()
         self.assertEqual(len(self.controller.calls), count)
         book = Book(
-            "a",
-            "Alpha complete",
-            (Chapter("chapter", "Opening", 75),),
+            id="a",
+            title="Alpha complete",
+            chapters=(Chapter(id="chapter", title="Opening", duration_seconds=75),),
             author="Author",
             series="Series",
             contributors=("Narrator",),
@@ -1072,7 +1079,9 @@ class GuiTests(unittest.TestCase):
         from PySide6.QtGui import QImage
 
         self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
-        book = Book("a", "Alpha", (Chapter("chapter", "Opening", 75),))
+        book = Book(
+            id="a", title="Alpha", chapters=(Chapter(id="chapter", title="Opening", duration_seconds=75),)
+        )
         image = QImage(40, 40, QImage.Format.Format_RGB32)
         image.fill(Qt.GlobalColor.blue)
         buffer = QBuffer()
@@ -1091,9 +1100,12 @@ class GuiTests(unittest.TestCase):
         from PySide6.QtWidgets import QAbstractScrollArea, QLabel
 
         book = Book(
-            "a",
-            "Example book",
-            tuple(Chapter(f"chapter-{i}", f"Example chapter {i}", 60) for i in range(12)),
+            id="a",
+            title="Example book",
+            chapters=tuple(
+                Chapter(id=f"chapter-{i}", title=f"Example chapter {i}", duration_seconds=60)
+                for i in range(12)
+            ),
             description="A long example description. " * 20,
         )
         self.controller.state = replace(
@@ -1398,11 +1410,11 @@ class GuiTests(unittest.TestCase):
 
     def test_groups_sort_by_show_and_season_but_keep_book_and_catalog_order(self):
         entries = (
-            LibraryEntry("b", "Beta", series="beta show", season="Season 1"),
-            LibraryEntry("z", "Z comes first", series="Alpha show", season="Season 2"),
-            LibraryEntry("a1", "One", series="Alpha show", season="Season 1"),
-            LibraryEntry("a10", "Ten", series="Alpha show", season="Season 10"),
-            LibraryEntry("a", "A comes second", series="Alpha show", season="Season 2"),
+            LibraryEntry(id="b", title="Beta", series="beta show", season="Season 1"),
+            LibraryEntry(id="z", title="Z comes first", series="Alpha show", season="Season 2"),
+            LibraryEntry(id="a1", title="One", series="Alpha show", season="Season 1"),
+            LibraryEntry(id="a10", title="Ten", series="Alpha show", season="Season 10"),
+            LibraryEntry(id="a", title="A comes second", series="Alpha show", season="Season 2"),
         )
         self.controller.state = replace(self.controller.state, entries=entries)
         self.window._poll()
@@ -1425,10 +1437,10 @@ class GuiTests(unittest.TestCase):
 
     def test_backup_selection_follows_tree_order_including_filtered_and_collapsed_books(self):
         entries = (
-            LibraryEntry("z", "Last show", series="Zulu", season="Season 1", ordinal="1"),
-            LibraryEntry("ten", "Episode ten", series="Alpha", season="Season 1", ordinal="10"),
-            LibraryEntry("next", "Next season", series="Alpha", season="Season 2", ordinal="1"),
-            LibraryEntry("two", "Episode two", series="Alpha", season="Season 1", ordinal="2"),
+            LibraryEntry(id="z", title="Last show", series="Zulu", season="Season 1", ordinal="1"),
+            LibraryEntry(id="ten", title="Episode ten", series="Alpha", season="Season 1", ordinal="10"),
+            LibraryEntry(id="next", title="Next season", series="Alpha", season="Season 2", ordinal="1"),
+            LibraryEntry(id="two", title="Episode two", series="Alpha", season="Season 1", ordinal="2"),
         )
         self.controller.state = replace(self.controller.state, entries=entries)
         self.window._poll()

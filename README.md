@@ -75,6 +75,8 @@ Alternatively, create a virtual environment with Python 3.11+ and run `python -m
 
 Audiobook filenames and path components use pathvalidate’s universal filename rules; source-path containment and collision handling remain enforced by the application. Sizes and transfer rates use Qt’s locale-aware IEC formatter.
 
+Domain values, provider responses, manifests, and resource/network limits use strict Pydantic validation. Domain models are immutable and use Pydantic’s standard validation and serialization APIs. Typed manifests validate nested books/assets/settings and their chapter, artwork, and fingerprint associations. Filesystem boundaries separately enforce owned paths and byte checksums. Provider fallbacks and stream locations are validated only when used.
+
 File ownership uses Portalocker. Windows filesystem operations use pywin32, installed automatically only on Windows; the application does not maintain its own Windows C bindings.
 
 Use a local backup filesystem. Native file locking protects ownership; finished files are moved into place without overwriting an existing destination. On Windows, publication uses write-through moves and flushed file contents; directory fsync is unavailable, so power-loss durability is not identical to Unix. Network shares and removable filesystems have not been qualified. The test workflow covers Windows, Linux, and macOS; a passing local Mac test run alone does not establish Windows/Linux support.

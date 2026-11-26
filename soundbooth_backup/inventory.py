@@ -42,16 +42,16 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
     for run in reversed(store.list_runs()):
         entries = {value["id"]: LibraryEntry(**value) for value in run["settings"].get("entries", [])}
         for value in run["books"]:
-            frozen_book = Book.from_dict(value)
+            frozen_book = Book.model_validate(value)
             entries.setdefault(
                 frozen_book.id,
                 LibraryEntry(
-                    frozen_book.id,
-                    frozen_book.title,
-                    frozen_book.author,
-                    frozen_book.series,
-                    frozen_book.season,
-                    frozen_book.ordinal,
+                    id=frozen_book.id,
+                    title=frozen_book.title,
+                    author=frozen_book.author,
+                    series=frozen_book.series,
+                    season=frozen_book.season,
+                    ordinal=frozen_book.ordinal,
                 ),
             )
         for entry in entries.values():
@@ -66,7 +66,7 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
             book: Book | None = None
             if manifest_path:
                 manifest = read_manifest(manifest_path)
-                book = Book.from_dict(manifest["book"])
+                book = manifest.book
                 audiobook = store.visible_audiobook(manifest_path)
             duration = sum(chapter.duration_seconds for chapter in book.chapters) if book else None
             try:
@@ -77,7 +77,14 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
             if saved:
                 entry = saved[1]
             elif book:
-                entry = LibraryEntry(book_id, book.title, book.author, book.series, book.season, book.ordinal)
+                entry = LibraryEntry(
+                    id=book_id,
+                    title=book.title,
+                    author=book.author,
+                    series=book.series,
+                    season=book.season,
+                    ordinal=book.ordinal,
+                )
             else:
                 continue
             run_id, error = None, None
@@ -87,7 +94,7 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
                 jobs = [job for job in ledger.jobs(run["id"]) if job.book_id == book_id]
                 completed = sum(job.state == "done" for job in jobs)
                 frozen = next(
-                    (Book.from_dict(value) for value in run["books"] if value["id"] == book_id), None
+                    (Book.model_validate(value) for value in run["books"] if value["id"] == book_id), None
                 )
                 if frozen:
                     total = task_count(frozen, {job.kind for job in jobs})

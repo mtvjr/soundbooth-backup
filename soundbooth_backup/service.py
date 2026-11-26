@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor, wait, FIRST_COMPLETED
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from contextlib import nullcontext
 from pathlib import Path
 import hashlib
@@ -72,7 +72,7 @@ class Options:
     replace_backups: bool = False
 
     def to_dict(self) -> dict:
-        return {"audio": self.audio.to_dict(), "budget": asdict(self.budget)}
+        return {"audio": self.audio.model_dump(mode="json"), "budget": self.budget.model_dump(mode="json")}
 
     @classmethod
     def from_dict(cls, value: dict) -> Options:
@@ -273,22 +273,23 @@ class BackupService:
                 Options.from_dict(saved["settings"]["options"]), no_cover=self.options.no_cover
             )
             for value in saved["books"]:
-                book = Book.from_dict(value)
+                book = Book.model_validate(value)
                 context = contexts[book.id]
                 context.book = book
                 completed = self.store.completed_generation(resume_id, book.id)
                 if completed:
                     captured = self.store.verify_audiobook(completed)
-                    if captured["book"] != book.to_dict():
+                    if captured.book != book:
                         raise IntegrityFailure("Completed generation differs from the frozen run snapshot")
-                    context.complete(completed, reused=captured["run_id"] != resume_id)
+                    context.complete(completed, reused=captured.run_id != resume_id)
                     completed_books.add(book.id)
                     self.progress(f"Already published; retaining {book.title}")
             run_id = resume_id
             self.store.set_run_status(run_id, "Active")
         else:
             run_id = self.store.create_run(
-                [], {"options": self.options.to_dict(), "entries": [e.to_dict() for e in entries]}
+                [],
+                {"options": self.options.to_dict(), "entries": [e.model_dump(mode="json") for e in entries]},
             )
         return run_id, contexts, completed_books
 
@@ -644,7 +645,7 @@ class BackupService:
             cached = context.sources.get(job.subject)
             path = self.store.asset_path(cached) if cached else context.candidates[job.subject]
             if cached and cached.frames and cached.normalization == self.audio.normalization:
-                evidence = AudioEvidence(cached.frames, cached.normalization)
+                evidence = AudioEvidence(frames=cached.frames, normalization=cached.normalization)
             else:
                 evidence = self.audio.inspect_source(path, cancel=self.cancel)
             chapter = self._chapter(context, job.subject)
@@ -710,8 +711,8 @@ class BackupService:
                 if current is not None:
                     manifest = read_manifest(current)
                     if (
-                        manifest["book"] == context.book.to_dict()
-                        and manifest["settings"] == self.options.audio.to_dict()
+                        manifest.book == context.book
+                        and manifest.settings == self.options.audio
                         and self.store.matches_run_captures(run_id, job.book_id, manifest)
                     ):
                         context.existing_manifest = current
@@ -743,8 +744,8 @@ class BackupService:
             ledger.add(run_id, job.book_id, Kind.CLEANUP, dependencies=(publish,))
         elif job.kind == Kind.CHECK_EXISTING:
             assert isinstance(result, ExistingResult) and context.book
-            for chapter, record in zip(context.book.chapters, result.manifest["sources"], strict=True):
-                warning = validate_source_duration(chapter, _evidence(Asset.from_dict(record)))
+            for chapter, record in zip(context.book.chapters, result.manifest.sources, strict=True):
+                warning = validate_source_duration(chapter, _evidence(record))
                 if warning:
                     self.progress(f"Warning: {context.entry.title}: {warning}")
             self.store.record_generation_reuse(run_id, context.book, result.path, result.manifest)
@@ -792,7 +793,7 @@ class BackupService:
             [context.sources[c.id] for c in context.book.chapters],
             context.cover,
             context.output,
-            self.options.audio.to_dict(),
+            self.options.audio,
             run_id,
             self.audio.normalization,
             tool_versions=self.audio.tool_versions,
@@ -804,7 +805,7 @@ class BackupService:
 def _evidence(asset: Asset) -> AudioEvidence:
     if asset.frames is None or asset.normalization is None:
         raise IntegrityFailure("Source is missing normalized decoding evidence")
-    return AudioEvidence(asset.frames, asset.normalization)
+    return AudioEvidence(frames=asset.frames, normalization=asset.normalization)
 
 
 def verify_completed_audiobook(
@@ -814,11 +815,11 @@ def verify_completed_audiobook(
     path = path / "manifest.json" if path.is_dir() else path
     manifest = verify_audiobook(path)
     audio.validate_m4b(
-        path.parent / manifest["audio"]["path"],
-        Book.from_dict(manifest["book"]),
-        [_evidence(Asset.from_dict(record)).frames for record in manifest["sources"]],
-        manifest["cover"] is not None,
-        settings=AudioSettings(**manifest["settings"]),
+        path.parent / manifest.audio.path,
+        manifest.book,
+        [_evidence(record).frames for record in manifest.sources],
+        manifest.cover is not None,
+        settings=manifest.settings,
         cancel=cancel,
     )
     return manifest
@@ -827,30 +828,30 @@ def verify_completed_audiobook(
 def verify_backup(path: Path, audio: AudioTools, cancel: threading.Event | None = None) -> Manifest:
     path = path / "manifest.json" if path.is_dir() else path
     manifest = verify_files(path)
-    book = Book.from_dict(manifest["book"])
-    sources = [Asset.from_dict(a) for a in manifest["sources"]]
+    book = manifest.book
+    sources = manifest.sources
     for asset in sources:
-        evidence = audio.inspect_source(resolve_asset(path, asset.to_dict()), cancel=cancel)
+        evidence = audio.inspect_source(resolve_asset(path, asset), cancel=cancel)
         if asset.normalization == evidence.normalization and asset.frames != evidence.frames:
             raise IntegrityFailure("Source measurements disagree with saved evidence")
     # Validate the captured output against its captured timeline, not a newer decoder's derived timeline.
     audio.validate_m4b(
-        path.parent / manifest["audio"]["path"],
+        path.parent / manifest.audio.path,
         book,
         [_evidence(a).frames for a in sources],
-        manifest["cover"] is not None,
-        settings=AudioSettings(**manifest["settings"]),
+        manifest.cover is not None,
+        settings=manifest.settings,
         cancel=cancel,
     )
     return manifest
 
 
 def _copy_checked(
-    source: Path, target: Path, record: dict, resources: Resources, cancel: threading.Event | None
+    source: Path, target: Path, record: Asset, resources: Resources, cancel: threading.Event | None
 ) -> None:
     """Copy external input under a disk reservation and check the bytes actually imported."""
     key = uuid.uuid4().hex
-    if not resources.reserve(key, record["size"], target.parent):
+    if not resources.reserve(key, record.size, target.parent):
         raise BlockedCapacity("Insufficient disk capacity to import a source asset")
     digest = hashlib.sha256()
     total = 0
@@ -860,13 +861,13 @@ def _copy_checked(
                 if cancel is not None and cancel.is_set():
                     raise Cancelled("Offline build cancelled")
                 total += len(block)
-                if total > record["size"]:
+                if total > record.size:
                     raise IntegrityFailure("Export asset changed while being imported")
                 digest.update(block)
                 outgoing.write(block)
             outgoing.flush()
             os.fsync(outgoing.fileno())
-        if total != record["size"] or digest.hexdigest() != record["sha256"]:
+        if total != record.size or digest.hexdigest() != record.sha256:
             raise IntegrityFailure("Export asset changed while being imported")
     except BaseException:
         target.unlink(missing_ok=True)
@@ -931,11 +932,11 @@ def rebuild(
         saved = store.load_run(resume_id)
         if saved["status"] not in ("Active", "Resumable") or saved["settings"].get("mode") != "offline":
             raise StorageFailure("This run is not a resumable offline build")
-        frozen = Book.from_dict(saved["books"][0])
+        frozen = Book.model_validate(saved["books"][0])
         completed = store.completed_generation(resume_id, frozen.id)
         if completed:
             captured = store.verify_audiobook(completed)
-            if captured["book"] != frozen.to_dict():
+            if captured.book != frozen:
                 raise IntegrityFailure("Completed build differs from its frozen snapshot")
             store.set_run_status(resume_id, "Published")
             progress(f"Recovered completed offline build: {completed.parent}")
@@ -943,11 +944,11 @@ def rebuild(
         options = Options.from_dict(saved["settings"]["options"])
     path = path / "manifest.json" if path.is_dir() else path
     manifest = verify_backup(path, audio)
-    book = Book.from_dict(manifest["book"])
+    book = manifest.book
     if resume_id:
         if (
-            saved["books"] != [book.to_dict()]
-            or saved["settings"]["import_fingerprint"] != manifest["build_fingerprint"]
+            saved["books"] != [book.model_dump(mode="json")]
+            or saved["settings"]["import_fingerprint"] != manifest.build_fingerprint
         ):
             raise IntegrityFailure("Offline inputs differ from the frozen import snapshot")
         run = resume_id
@@ -960,19 +961,19 @@ def rebuild(
                 "entries": [],
                 "mode": "offline",
                 "source_manifest": str(path.absolute()),
-                "import_fingerprint": manifest["build_fingerprint"],
+                "import_fingerprint": manifest.build_fingerprint,
             },
         )
     resources = Resources(store.root, options.budget)
     sources: list[Asset] = []
     try:
-        for chapter, record in zip(book.chapters, manifest["sources"], strict=True):
-            if record["size"] > options.budget.max_asset_bytes:
+        for chapter, record in zip(book.chapters, manifest.sources, strict=True):
+            if record.size > options.budget.max_asset_bytes:
                 raise BlockedCapacity("An imported source exceeds the configured asset-size limit")
             cached = store.find_run_source(run, book.id, chapter)
             if cached is None:
                 cached = store.find_source(book.id, chapter)
-            if cached is not None and cached.sha256 == record["sha256"]:
+            if cached is not None and cached.sha256 == record.sha256:
                 if cached.normalization != audio.normalization:
                     cached = store.update_evidence(cached, audio.inspect_source(store.asset_path(cached)))
                 store.capture_source(run, book.id, chapter, cached)
@@ -982,8 +983,8 @@ def rebuild(
             target = directory / "source.mp3"
             _copy_checked(resolve_asset(path, record), target, record, resources, audio.cancel)
             evidence = (
-                _evidence(Asset.from_dict(record))
-                if record["normalization"] == audio.normalization
+                _evidence(record)
+                if record.normalization == audio.normalization
                 else audio.inspect_source(target)
             )
             sources.append(store.adopt(target, book.id, chapter, "source", evidence, run))
@@ -992,11 +993,11 @@ def rebuild(
             if warning:
                 progress(f"Warning: {book.title}: {warning}")
         cover = store.find_run_cover(run, book.id)
-        if manifest["cover"] and cover is None:
+        if manifest.cover and cover is None:
             directory = store.stage(run, book.id) / uuid.uuid4().hex
             target = directory / "cover.jpg"
             _copy_checked(
-                resolve_asset(path, manifest["cover"]), target, manifest["cover"], resources, audio.cancel
+                resolve_asset(path, manifest.cover), target, manifest.cover, resources, audio.cancel
             )
             cover = store.adopt(target, book.id, None, "cover", None, run)
         build_dir = store.stage(run, book.id) / uuid.uuid4().hex
@@ -1018,7 +1019,7 @@ def rebuild(
                 sources,
                 cover,
                 output,
-                options.audio.to_dict(),
+                options.audio,
                 run,
                 audio.normalization,
                 tool_versions=audio.tool_versions,

@@ -6,6 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from soundbooth_backup.models import AudioSettings
 from soundbooth_backup.desktop import DesktopController
 from soundbooth_backup.inventory import read_inventory
 from soundbooth_backup.jobs import Ledger
@@ -20,20 +21,33 @@ class InventoryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "Downloads"
-        self.entry = LibraryEntry("book", "Title", "Author", "Series", "Season 1", "1")
-        self.book = Book("book", "Title", (Chapter("chapter", "Scene", 1),), author="Author", series="Series")
+        self.entry = LibraryEntry(
+            id="book", title="Title", author="Author", series="Series", season="Season 1", ordinal="1"
+        )
+        self.book = Book(
+            id="book",
+            title="Title",
+            chapters=(Chapter(id="chapter", title="Scene", duration_seconds=1),),
+            author="Author",
+            series="Series",
+        )
 
     def completed(self):
         with Store(self.root).lock() as store:
-            run = store.create_run([self.book], {"entries": [self.entry.to_dict()]})
+            run = store.create_run([self.book], {"entries": [self.entry.model_dump(mode="json")]})
             source = store.stage(run, self.book.id) / "source.part"
             source.write_bytes(b"original fixture")
             asset = store.adopt(
-                source, self.book.id, self.book.chapters[0], "source", AudioEvidence(48000, "v1"), run
+                source,
+                self.book.id,
+                self.book.chapters[0],
+                "source",
+                AudioEvidence(frames=48000, normalization="v1"),
+                run,
             )
             output = store.stage(run, self.book.id) / "output.m4b"
             output.write_bytes(b"compiled fixture")
-            manifest = store.publish(self.book, [asset], None, output, {}, run, "v1")
+            manifest = store.publish(self.book, [asset], None, output, AudioSettings(), run, "v1")
             store.set_run_status(run, "Published")
             return manifest, store.visible_audiobook(manifest)
 
@@ -67,7 +81,7 @@ class InventoryTests(unittest.TestCase):
     def test_failed_latest_attempt_preserves_openable_file_and_original_run(self):
         manifest, audio = self.completed()
         with Store(self.root).lock() as store:
-            run = store.create_run([self.book], {"entries": [self.entry.to_dict()]})
+            run = store.create_run([self.book], {"entries": [self.entry.model_dump(mode="json")]})
             with Ledger(store.db_path) as ledger:
                 fetch = ledger.add(run, self.book.id, Kind.FETCH)
                 ledger.state(fetch, "done")
@@ -86,9 +100,9 @@ class InventoryTests(unittest.TestCase):
     def test_successful_new_run_supersedes_older_unfinished_attempt(self):
         manifest, _ = self.completed()
         with Store(self.root).lock() as store:
-            older = store.create_run([self.book], {"entries": [self.entry.to_dict()]})
+            older = store.create_run([self.book], {"entries": [self.entry.model_dump(mode="json")]})
             store.set_run_status(older, "Resumable")
-            latest = store.create_run([self.book], {"entries": [self.entry.to_dict()]})
+            latest = store.create_run([self.book], {"entries": [self.entry.model_dump(mode="json")]})
             store.record_generation_reuse(latest, self.book, manifest, read_manifest(manifest))
             store.set_run_status(latest, "Published")
             row = read_inventory(store)[0]

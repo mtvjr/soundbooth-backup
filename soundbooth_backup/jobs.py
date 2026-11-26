@@ -8,10 +8,12 @@ import shutil
 import sqlite3
 import stat
 import threading
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from .errors import BlockedCapacity, IntegrityFailure
-from .models import fingerprint
+from .models import DomainValue, PositiveInt, fingerprint
 from .stages import JobState, Kind
 
 
@@ -155,18 +157,11 @@ class Ledger:
         return [j for j in jobs if j.state == "pending" and set(j.dependencies) <= done]
 
 
-@dataclass(frozen=True)
-class BudgetSettings:
-    safety_bytes: int = 1024**3
-    max_asset_bytes: int = 2 * 1024**3
-    backlog_bytes: int = 512 * 1024**2
-    backlog_count: int = 4
-
-    def __post_init__(self):
-        if min(self.safety_bytes, self.max_asset_bytes, self.backlog_bytes, self.backlog_count) < 0:
-            raise ValueError("Resource limits must be nonnegative")
-        if not self.max_asset_bytes or not self.backlog_count or not self.backlog_bytes:
-            raise ValueError("Asset/backlog limits must be positive")
+class BudgetSettings(DomainValue):
+    safety_bytes: Annotated[int, Field(ge=0)] = 1024**3
+    max_asset_bytes: PositiveInt = 2 * 1024**3
+    backlog_bytes: PositiveInt = 512 * 1024**2
+    backlog_count: PositiveInt = 4
 
 
 @dataclass

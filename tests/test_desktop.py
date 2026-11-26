@@ -9,9 +9,11 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from soundbooth_backup.models import AudioSettings
 from soundbooth_backup.desktop import DesktopController
 from soundbooth_backup.errors import BackupError, Cancelled, OwnershipError
 from soundbooth_backup.models import Book, Chapter, LibraryEntry
+from soundbooth_backup.records import Manifest
 from soundbooth_backup.service import Report
 from soundbooth_backup.storage import Store
 from soundbooth_backup.models import AudioEvidence
@@ -25,7 +27,7 @@ class DesktopTests(unittest.TestCase):
         self.root = Path(self.temp.name) / "backups"
         self.controller = DesktopController(self.root)
         self.addCleanup(self.close)
-        self.entries = [LibraryEntry("a", "First book"), LibraryEntry("b", "Second book")]
+        self.entries = [LibraryEntry(id="a", title="First book"), LibraryEntry(id="b", title="Second book")]
 
     def close(self):
         self.controller.cancel()
@@ -67,17 +69,27 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(self.load("synthetic-session").authentication_failure)
 
     def test_completed_discovery_after_restart_checks_and_relinks_visible_files(self):
-        book = Book("b", "Saved book", (Chapter("c", "Opening", 1),), author="Author")
+        book = Book(
+            id="b",
+            title="Saved book",
+            chapters=(Chapter(id="c", title="Opening", duration_seconds=1),),
+            author="Author",
+        )
         with Store(self.root).lock() as store:
             run = store.create_run([book], {})
             scratch = store.stage(run, book.id) / "source.part"
             scratch.write_bytes(b"fixture original")
             source = store.adopt(
-                scratch, book.id, book.chapters[0], "source", AudioEvidence(48000, "v1"), run
+                scratch,
+                book.id,
+                book.chapters[0],
+                "source",
+                AudioEvidence(frames=48000, normalization="v1"),
+                run,
             )
             output = store.stage(run, book.id) / "audio.m4b"
             output.write_bytes(b"fixture verified audio")
-            manifest = store.publish(book, [source], None, output, {}, run, "v1")
+            manifest = store.publish(book, [source], None, output, AudioSettings(), run, "v1")
             public = store.visible_audiobook(manifest)
         renamed = self.root / "Renamed.M4B"
         public.rename(renamed)
@@ -136,8 +148,8 @@ class DesktopTests(unittest.TestCase):
 
     def test_saved_purchases_appear_before_backup_scan_finishes(self):
         self.entries = [
-            LibraryEntry("a", "Unbacked book", series="Series", season="Season 1"),
-            LibraryEntry("b", "Another book", series="Series", season="Season 2"),
+            LibraryEntry(id="a", title="Unbacked book", series="Series", season="Season 1"),
+            LibraryEntry(id="b", title="Another book", series="Series", season="Season 2"),
         ]
         self.load()
         fresh = DesktopController(self.root)
@@ -171,7 +183,9 @@ class DesktopTests(unittest.TestCase):
 
     def test_details_use_selected_book_and_public_bounded_cover_request(self):
         self.load()
-        book = Book("b", "Second book", (Chapter("c", "Opening", 60),))
+        book = Book(
+            id="b", title="Second book", chapters=(Chapter(id="c", title="Opening", duration_seconds=60),)
+        )
         with (
             patch("soundbooth_backup.desktop.NetworkClient") as client,
             patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
@@ -192,7 +206,9 @@ class DesktopTests(unittest.TestCase):
 
     def test_cover_failure_preserves_metadata_and_new_library_clears_details(self):
         self.load()
-        book = Book("a", "First book", (Chapter("c", "Opening", 60),))
+        book = Book(
+            id="a", title="First book", chapters=(Chapter(id="c", title="Opening", duration_seconds=60),)
+        )
         with (
             patch("soundbooth_backup.desktop.NetworkClient") as client,
             patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
@@ -213,7 +229,13 @@ class DesktopTests(unittest.TestCase):
             for i in range(20):
                 book_id = f"book{i}"
                 self.controller._cache_preview(
-                    book_id, Book(book_id, "Book", (Chapter("c", "Opening", 60),)), b""
+                    book_id,
+                    Book(
+                        id=book_id,
+                        title="Book",
+                        chapters=(Chapter(id="c", title="Opening", duration_seconds=60),),
+                    ),
+                    b"",
                 )
         self.assertEqual(len(self.controller._detail_cache), 16)
         self.assertEqual(len(self.controller.snapshot().durations), 20)
@@ -224,7 +246,12 @@ class DesktopTests(unittest.TestCase):
     def test_revisited_preview_uses_cached_metadata_and_cover_without_network(self):
         self.load()
         books = {
-            entry.id: Book(entry.id, entry.title, (Chapter("c", "Opening", 60),)) for entry in self.entries
+            entry.id: Book(
+                id=entry.id,
+                title=entry.title,
+                chapters=(Chapter(id="c", title="Opening", duration_seconds=60),),
+            )
+            for entry in self.entries
         }
         with (
             patch("soundbooth_backup.desktop.NetworkClient") as client,
@@ -246,7 +273,10 @@ class DesktopTests(unittest.TestCase):
 
     def test_same_length_library_reload_updates_values_and_invalidates_old_selection(self):
         self.load()
-        self.entries = [LibraryEntry("new-a", "New title"), LibraryEntry("new-b", "Other title")]
+        self.entries = [
+            LibraryEntry(id="new-a", title="New title"),
+            LibraryEntry(id="new-b", title="Other title"),
+        ]
         state = self.load("new-session")
         self.assertEqual(state.entries[0].id, "new-a")
         with self.assertRaises(ValueError):
@@ -413,7 +443,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(state.outputs, ("/completed/manifest.json",))
 
     def test_verify_checks_only_requested_books_and_continues_after_failure(self):
-        entries = self.entries + [LibraryEntry("c", "Unchecked book")]
+        entries = self.entries + [LibraryEntry(id="c", title="Unchecked book")]
         self.controller._local_backups = tuple(
             LocalBackup(
                 entry=entry,
@@ -426,7 +456,14 @@ class DesktopTests(unittest.TestCase):
         def verify(path, tools, cancel):
             if path.parent.name == "a":
                 raise BackupError("Synthetic invalid audiobook")
-            return {"book": {"title": "Second book"}}
+            return MagicMock(
+                spec=Manifest,
+                book=Book(
+                    id="b",
+                    title="Second book",
+                    chapters=(Chapter(id="c1", title="Opening", duration_seconds=1),),
+                ),
+            )
 
         with (
             patch("soundbooth_backup.desktop.manifest_ownership", side_effect=lambda path: nullcontext()),
@@ -454,7 +491,14 @@ class DesktopTests(unittest.TestCase):
 
         def verify(path, tools, cancel):
             cancel.set()
-            return {"book": {"title": "First book"}}
+            return MagicMock(
+                spec=Manifest,
+                book=Book(
+                    id="a",
+                    title="First book",
+                    chapters=(Chapter(id="c1", title="Opening", duration_seconds=1),),
+                ),
+            )
 
         with (
             patch("soundbooth_backup.desktop.manifest_ownership", side_effect=lambda path: nullcontext()),
@@ -536,7 +580,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual({row.book_id for row in state.book_progress}, {"a", "b"})
 
     def test_backup_keeps_requested_order_across_interleaved_fresh_and_saved_work(self):
-        self.entries = [LibraryEntry(key, key.upper()) for key in ("d", "b", "a", "c")]
+        self.entries = [LibraryEntry(id=key, title=key.upper()) for key in ("d", "b", "a", "c")]
         self.load()
         known = {entry.id: entry for entry in self.entries}
         rows = tuple(LocalBackup(known[key], run_id="original") for key in ("b", "d"))
@@ -549,7 +593,7 @@ class DesktopTests(unittest.TestCase):
                 "id": "remaining",
                 "status": "Resumable",
                 "books": [],
-                "settings": {"entries": [known["d"].to_dict()]},
+                "settings": {"entries": [known["d"].model_dump(mode="json")]},
             }
         ]
         calls = []

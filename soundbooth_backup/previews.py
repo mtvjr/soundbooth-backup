@@ -27,11 +27,11 @@ class PreviewCache:
         metadata = safe_path(self.root, f"previews/{entry.id}/metadata.json")
         try:
             value = json.loads(metadata.read_text(encoding="utf-8"))
-            if value["entry"] != entry.to_dict():
+            if value["entry"] != entry.model_dump(mode="json"):
                 return None
             if generation is not None and value.get("generation") != str(generation):
                 return None
-            book = Book.from_dict(value["book"])
+            book = Book.model_validate(value["book"])
             if book.id != entry.id:
                 return None
             cover = b""
@@ -57,8 +57,8 @@ class PreviewCache:
         write_json(
             safe_path(self.root, f"previews/{entry.id}/metadata.json"),
             {
-                "entry": entry.to_dict(),
-                "book": preview.book.to_dict(),
+                "entry": entry.model_dump(mode="json"),
+                "book": preview.book.model_dump(mode="json"),
                 "cover_sha256": hashlib.sha256(preview.cover).hexdigest() if preview.cover else None,
                 "cover_pending": preview.cover_pending,
                 "generation": str(generation) if generation else None,

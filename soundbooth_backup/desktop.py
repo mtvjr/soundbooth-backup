@@ -204,7 +204,10 @@ class DesktopController:
             with Store(root).lock() as store:
                 write_json(
                     safe_path(store.root, "library.json"),
-                    {"session_fingerprint": session, "entries": [entry.to_dict() for entry in entries]},
+                    {
+                        "session_fingerprint": session,
+                        "entries": [entry.model_dump(mode="json") for entry in entries],
+                    },
                 )
                 local = read_inventory(store)
             with self._lock:
@@ -309,16 +312,16 @@ class DesktopController:
                         path = local[entry.id]
                         with manifest_ownership(path):
                             value = read_manifest(path)
-                            cover = value["cover"]
+                            cover = value.cover
                             prior = cache.read(entry)
                             artwork = (
                                 resolve_asset(path, cover).read_bytes()
-                                if cover and cover["size"] <= MAX_COVER_BYTES
+                                if cover and cover.size <= MAX_COVER_BYTES
                                 else prior.cover
                                 if prior
                                 else b""
                             )
-                            preview = Preview(Book.from_dict(value["book"]), artwork)
+                            preview = Preview(value.book, artwork)
                         cache.save(entry, preview, generation=path)
                     except (BackupError, OSError, ValueError):
                         pass
@@ -431,11 +434,11 @@ class DesktopController:
                 assert local.manifest is not None
                 with manifest_ownership(local.manifest):
                     manifest = read_manifest(local.manifest)
-                    book = Book.from_dict(manifest["book"])
-                    cover = manifest["cover"]
+                    book = manifest.book
+                    cover = manifest.cover
                     artwork = (
                         resolve_asset(local.manifest, cover).read_bytes()
-                        if cover and cover["size"] <= 8 * 1024**2
+                        if cover and cover.size <= 8 * 1024**2
                         else b""
                     )
                 with self._lock:
@@ -868,7 +871,7 @@ class DesktopController:
                         value = verify_completed_audiobook(row.manifest, self._tools(), cancel=self._cancel)
                     passed += 1
                     progress[book_id] = BookProgress(book_id, 1, 1, "published", "Verified audiobook")
-                    self._emit(f"Verified: {value['book']['title']}")
+                    self._emit(f"Verified: {value.book.title}")
                 except Cancelled:
                     break
                 except (BackupError, OSError, ValueError) as error:

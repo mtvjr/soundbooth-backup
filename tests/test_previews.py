@@ -21,7 +21,7 @@ class PreviewTests(unittest.TestCase):
     def test_automatic_scan_prioritizes_selected_book_over_waiting_backup_without_interrupting(self):
         with tempfile.TemporaryDirectory() as directory:
             controller = DesktopController(Path(directory))
-            entries = tuple(LibraryEntry(key, key.upper()) for key in ("a", "b", "c"))
+            entries = tuple(LibraryEntry(id=key, title=key.upper()) for key in ("a", "b", "c"))
             controller._entries = entries
             import hashlib
 
@@ -35,7 +35,15 @@ class PreviewTests(unittest.TestCase):
                     started.set()
                     if not release.wait(3):
                         raise AssertionError("Current metadata task was not released")
-                return RemoteBook(Book(book_id, entry.title, (Chapter("c", "Scene", 1),)), {}, None)
+                return RemoteBook(
+                    Book(
+                        id=book_id,
+                        title=entry.title,
+                        chapters=(Chapter(id="c", title="Scene", duration_seconds=1),),
+                    ),
+                    {},
+                    None,
+                )
 
             def backup():
                 def priority():
@@ -85,8 +93,13 @@ class PreviewTests(unittest.TestCase):
 
     def test_cover_and_metadata_persist_and_detect_missing_artwork(self):
         with tempfile.TemporaryDirectory() as directory:
-            entry = LibraryEntry("book", "Title")
-            preview = Preview(Book("book", "Title", (Chapter("c", "Scene", 1),)), b"cover-bytes")
+            entry = LibraryEntry(id="book", title="Title")
+            preview = Preview(
+                Book(
+                    id="book", title="Title", chapters=(Chapter(id="c", title="Scene", duration_seconds=1),)
+                ),
+                b"cover-bytes",
+            )
             cache = PreviewCache(Path(directory))
             cache.save(entry, preview)
             self.assertEqual(PreviewCache(Path(directory)).read(entry), preview)
@@ -121,8 +134,13 @@ class PreviewTests(unittest.TestCase):
 
     def test_new_generation_invalidates_preview_without_discarding_saved_cover(self):
         with tempfile.TemporaryDirectory() as directory:
-            entry = LibraryEntry("book", "Title")
-            preview = Preview(Book("book", "Title", (Chapter("c", "Scene", 1),)), b"important-cover")
+            entry = LibraryEntry(id="book", title="Title")
+            preview = Preview(
+                Book(
+                    id="book", title="Title", chapters=(Chapter(id="c", title="Scene", duration_seconds=1),)
+                ),
+                b"important-cover",
+            )
             cache = PreviewCache(Path(directory))
             cache.save(entry, preview, generation=Path("/old/manifest.json"))
             self.assertEqual(cache.read(entry, generation=Path("/old/manifest.json")), preview)
