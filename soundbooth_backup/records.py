@@ -38,6 +38,21 @@ def build_fingerprint(
     )
 
 
+def check_contents(book: Book, sources: Sequence[Asset], cover: Asset | None, normalization: str) -> None:
+    """Cross-record rules for a generation's inputs, independent of its built audio."""
+    if len(sources) != len(book.chapters):
+        raise ValueError("Incomplete chapter inventory")
+    for chapter, source in zip(book.chapters, sources, strict=True):
+        if source.kind != "source" or source.source_key != chapter.source_key:
+            raise ValueError("Invalid chapter association")
+        if source.frames is None or source.normalization != normalization:
+            raise ValueError("Missing source verification evidence")
+    if cover is not None and cover.kind != "cover":
+        raise ValueError("Invalid artwork")
+    if book.cover_required and cover is None:
+        raise ValueError("Required cover absent")
+
+
 class Manifest(DomainValue):
     model_config = ConfigDict(serialize_by_alias=True, validate_by_name=True)
 
@@ -61,17 +76,7 @@ class Manifest(DomainValue):
 
     @model_validator(mode="after")
     def check_integrity(self) -> Self:
-        if len(self.sources) != len(self.book.chapters):
-            raise ValueError("Incomplete chapter inventory")
-        for chapter, source in zip(self.book.chapters, self.sources, strict=True):
-            if source.kind != "source" or source.source_key != chapter.source_key:
-                raise ValueError("Invalid chapter association")
-            if source.frames is None or source.normalization != self.normalization:
-                raise ValueError("Missing source verification evidence")
-        if self.cover is not None and self.cover.kind != "cover":
-            raise ValueError("Invalid artwork")
-        if self.book.cover_required and self.cover is None:
-            raise ValueError("Required cover absent")
+        check_contents(self.book, self.sources, self.cover, self.normalization)
         if self.build_fingerprint != build_fingerprint(
             self.book, self.sources, self.cover, self.settings, self.normalization
         ):

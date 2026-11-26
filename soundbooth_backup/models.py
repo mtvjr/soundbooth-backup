@@ -5,7 +5,7 @@ import hashlib
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError, field_validator
 
 STRICT = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 StableID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
@@ -19,7 +19,10 @@ _IDENTIFIER = TypeAdapter(StableID, config=STRICT)
 
 
 def identifier(value: str) -> str:
-    return _IDENTIFIER.validate_python(value)
+    try:
+        return _IDENTIFIER.validate_python(value)
+    except ValidationError:
+        raise ValueError("Invalid stable identifier") from None
 
 
 def fingerprint(value: Any) -> str:
@@ -29,9 +32,7 @@ def fingerprint(value: Any) -> str:
 
 
 class DomainValue(BaseModel):
-    model_config = ConfigDict(
-        strict=True, frozen=True, extra="forbid", hide_input_in_errors=True, revalidate_instances="always"
-    )
+    model_config = ConfigDict(**STRICT, frozen=True, revalidate_instances="always")
 
 
 class Chapter(DomainValue):

@@ -12,7 +12,14 @@ import threading
 from typing import Callable
 
 from .audio import AudioTools
-from .errors import BackupError, Cancelled, OwnershipError, AuthenticationRequired, PersistentNetworkFailure
+from .errors import (
+    BackupError,
+    Cancelled,
+    OwnershipError,
+    AuthenticationRequired,
+    PersistentNetworkFailure,
+    describe_error,
+)
 from .locations import manifest_ownership
 from .models import Book, LibraryEntry
 from .network import NetworkClient, NetworkSettings
@@ -21,7 +28,7 @@ from .service import BackupService, BookProgress, Options, Report, rebuild, veri
 from .storage import Store
 from .diagnostics import unexpected_failure
 from .inventory import LocalBackup, read_inventory
-from .manifests import read_manifest, resolve_asset
+from .manifests import read_manifest, resolve_record
 from .filesystem import write_json, safe_path
 from .previews import Preview, PreviewCache, MAX_COVER_BYTES
 from .transfers import TransferQueue
@@ -158,7 +165,7 @@ class DesktopController:
             self._record_session_rejection(self._secret)
             message, phase, error = str(exc), "failed", str(exc)
         except (BackupError, ValueError, OSError, KeyError) as exc:
-            message, phase, error = str(exc), "failed", str(exc)
+            message, phase, error = describe_error(exc), "failed", describe_error(exc)
         except Exception as exc:
             message = error = unexpected_failure(exc, "background operation")
             phase = "failed"
@@ -315,7 +322,7 @@ class DesktopController:
                             cover = value.cover
                             prior = cache.read(entry)
                             artwork = (
-                                resolve_asset(path, cover).read_bytes()
+                                resolve_record(path, value, cover).read_bytes()
                                 if cover and cover.size <= MAX_COVER_BYTES
                                 else prior.cover
                                 if prior
@@ -437,8 +444,8 @@ class DesktopController:
                     book = manifest.book
                     cover = manifest.cover
                     artwork = (
-                        resolve_asset(local.manifest, cover).read_bytes()
-                        if cover and cover.size <= 8 * 1024**2
+                        resolve_record(local.manifest, manifest, cover).read_bytes()
+                        if cover and cover.size <= MAX_COVER_BYTES
                         else b""
                     )
                 with self._lock:

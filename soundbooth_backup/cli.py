@@ -15,7 +15,7 @@ import threading
 
 from .audio import AudioTools
 from .filesystem import install_without_replacement
-from .errors import BackupError, Cancelled, IntegrityFailure
+from .errors import BackupError, Cancelled, IntegrityFailure, describe_error
 from .jobs import BudgetSettings
 from .models import AudioSettings, LibraryEntry, fingerprint
 from .network import NetworkClient, NetworkSettings
@@ -401,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Cancelled; completed backups remain available.", file=sys.stderr)
         return 130
     except (BackupError, ValueError, KeyError, OSError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"Error: {describe_error(error)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("Cancelled; completed backups remain available.", file=sys.stderr)

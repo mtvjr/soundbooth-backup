@@ -27,7 +27,7 @@ from .jobs import BudgetSettings, Job, Kind, Ledger, Resources
 from .models import Asset, AudioEvidence, AudioSettings, Book, Chapter, LibraryEntry
 from .provider import RemoteBook, SoundboothProvider
 from .storage import Store
-from .manifests import read_manifest, verify_files, verify_audiobook, resolve_asset
+from .manifests import read_manifest, verify_files, verify_audiobook, resolve_record
 from .stages import STAGES, Lane, ProgressStatus, task_count
 from .records import Manifest
 from .maintenance import clear_book_cache, reclaim_originals, prepare_fresh_backup
@@ -831,7 +831,7 @@ def verify_backup(path: Path, audio: AudioTools, cancel: threading.Event | None 
     book = manifest.book
     sources = manifest.sources
     for asset in sources:
-        evidence = audio.inspect_source(resolve_asset(path, asset), cancel=cancel)
+        evidence = audio.inspect_source(resolve_record(path, manifest, asset), cancel=cancel)
         if asset.normalization == evidence.normalization and asset.frames != evidence.frames:
             raise IntegrityFailure("Source measurements disagree with saved evidence")
     # Validate the captured output against its captured timeline, not a newer decoder's derived timeline.
@@ -981,7 +981,7 @@ def rebuild(
                 continue
             directory = store.stage(run, book.id) / uuid.uuid4().hex
             target = directory / "source.mp3"
-            _copy_checked(resolve_asset(path, record), target, record, resources, audio.cancel)
+            _copy_checked(resolve_record(path, manifest, record), target, record, resources, audio.cancel)
             evidence = (
                 _evidence(record)
                 if record.normalization == audio.normalization
@@ -997,7 +997,11 @@ def rebuild(
             directory = store.stage(run, book.id) / uuid.uuid4().hex
             target = directory / "cover.jpg"
             _copy_checked(
-                resolve_asset(path, manifest.cover), target, manifest.cover, resources, audio.cancel
+                resolve_record(path, manifest, manifest.cover),
+                target,
+                manifest.cover,
+                resources,
+                audio.cancel,
             )
             cover = store.adopt(target, book.id, None, "cover", None, run)
         build_dir = store.stage(run, book.id) / uuid.uuid4().hex

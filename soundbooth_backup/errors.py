@@ -1,5 +1,17 @@
 """Application failures with scheduler-relevant scope; messages never need URLs."""
 
+from pydantic import ValidationError
+
+
+def describe_error(error: BaseException) -> str:
+    """One-line user text; Pydantic's default rendering is a multi-line schema dump."""
+    if not isinstance(error, ValidationError):
+        return str(error)
+    return "; ".join(
+        f"Invalid {'.'.join(map(str, detail['loc'])) or 'value'}: {detail['msg']}"
+        for detail in error.errors(include_url=False)
+    )
+
 
 class BackupError(Exception):
     """A reportable failure, safe to show to the user."""

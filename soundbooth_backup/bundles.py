@@ -36,16 +36,12 @@ def export_bundle(manifest_file: Path, destination: Path) -> Path:
         ensure_directory(destination.parent)
         temporary = destination.with_name("." + destination.name + "." + uuid.uuid4().hex + ".tmp")
         ensure_directory(temporary)
-        exported_assets = tuple(
-            Asset.model_validate({**asset.model_dump(), "relative_path": f"assets/{asset.sha256}"})
-            for asset in manifest.assets
-        )
         output = Manifest.model_validate(
             {
                 **manifest.model_dump(),
                 "representation": "portable",
-                "sources": exported_assets[: len(manifest.sources)],
-                "cover": exported_assets[-1] if manifest.cover else None,
+                "sources": tuple(_portable(source) for source in manifest.sources),
+                "cover": _portable(manifest.cover) if manifest.cover else None,
             }
         )
         for original, exported in zip(manifest.assets, output.assets, strict=True):
@@ -55,7 +51,7 @@ def export_bundle(manifest_file: Path, destination: Path) -> Path:
                 copy_file(source, target)
             checks.check(target, exported)
         copy_file(path.parent / "audiobook.m4b", temporary / "audiobook.m4b")
-        write_json(temporary / "manifest.json", output.model_dump(mode="json", by_alias=True))
+        write_json(temporary / "manifest.json", output.model_dump(mode="json"))
         verify_files(temporary, check=checks.check)
         sync_directory(temporary)
         # An empty directory is also an existing destination. The platform
@@ -63,3 +59,7 @@ def export_bundle(manifest_file: Path, destination: Path) -> Path:
         install_without_replacement(temporary, destination)
         sync_directory(destination.parent)
         return destination
+
+
+def _portable(asset: Asset) -> Asset:
+    return Asset.model_validate({**asset.model_dump(), "relative_path": f"assets/{asset.sha256}"})

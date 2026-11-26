@@ -40,6 +40,7 @@ def managed_root(path, manifest: Manifest):
 
 
 def resolve_record(path: Path, manifest: Manifest, asset: Asset) -> Path:
+    path = manifest_path(path)
     if manifest.representation == "managed":
         expected = f"objects/{asset.sha256[:2]}/{asset.sha256}"
         if asset.relative_path != expected:

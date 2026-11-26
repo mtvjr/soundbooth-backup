@@ -5,7 +5,7 @@ import shutil
 
 from .errors import StorageFailure
 from .filesystem import remove_file, safe_path, write_json
-from .manifests import read_manifest, resolve_asset
+from .manifests import read_manifest, resolve_record
 from .models import identifier
 from .previews import Preview, PreviewCache
 
@@ -94,7 +94,7 @@ def delete_selected(store, entries, *, preserve_run: str | None = None) -> int:
             manifest = read_manifest(current)
             if PreviewCache(store.download_root).read(entry) is None:
                 cover = manifest.cover
-                artwork = resolve_asset(current, cover).read_bytes() if cover else b""
+                artwork = resolve_record(current, manifest, cover).read_bytes() if cover else b""
                 PreviewCache(store.download_root).save(entry, Preview(manifest.book, artwork))
             remove_file(store.visible_audiobook(current))
         directory = safe_path(store.root, f"books/{entry.id}")

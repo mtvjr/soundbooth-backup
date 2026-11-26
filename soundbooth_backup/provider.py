@@ -17,7 +17,7 @@ from urllib.parse import urljoin
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .errors import ProviderSchemaChanged, SourceChanged, UnavailableContent
-from .models import Book, Chapter, Duration, LibraryEntry, NonEmptyText, StableID, Title, identifier
+from .models import STRICT, Book, Chapter, Duration, LibraryEntry, NonEmptyText, StableID, Title, identifier
 from .network import NetworkClient, validate_url
 
 ORIGIN = "https://soundbooth.app"
@@ -184,7 +184,8 @@ def parse_library(html: str) -> list[LibraryEntry]:
 
 
 class _ProviderRecord(BaseModel):
-    model_config = ConfigDict(strict=True, extra="ignore", hide_input_in_errors=True)
+    # Provider responses gain fields over time; only the fields read here are validated.
+    model_config = ConfigDict(**{**STRICT, "extra": "ignore"})
 
 
 class _Person(_ProviderRecord):

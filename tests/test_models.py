@@ -6,7 +6,14 @@ import unittest
 from pydantic import ValidationError
 
 from soundbooth_backup.jobs import BudgetSettings
-from soundbooth_backup.models import AudioEvidence, AudioSettings, Book, Chapter, LibraryEntry
+from soundbooth_backup.models import (
+    AudioEvidence,
+    AudioSettings,
+    Book,
+    Chapter,
+    LibraryEntry,
+    identifier,
+)
 from soundbooth_backup.network import NetworkSettings
 
 
@@ -82,3 +89,7 @@ class ModelTests(unittest.TestCase):
         invalid_chapter = book.chapters[0].model_copy(update={"duration_seconds": -1})
         with self.assertRaises(ValidationError):
             Book.model_validate({**book.model_dump(), "chapters": (invalid_chapter,)})
+
+    def test_identifier_failures_have_a_stable_message(self):
+        with self.assertRaisesRegex(ValueError, "^Invalid stable identifier$"):
+            identifier("not/stable")

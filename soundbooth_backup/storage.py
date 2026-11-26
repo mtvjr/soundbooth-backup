@@ -18,7 +18,7 @@ from .platform import hide_directory, lock_fd, open_writer_lock
 from .errors import IntegrityFailure, OwnershipError, StorageFailure
 from .models import Asset, AudioEvidence, AudioSettings, Book, identifier
 from .layout import BackupLayout
-from .records import AudioRecord, Manifest, build_fingerprint
+from .records import AudioRecord, Manifest, build_fingerprint, check_contents
 from .stages import Kind, RunStatus
 from .jobs import Ledger
 from .filesystem import (
@@ -686,16 +686,7 @@ class Store:
             for record in manifest.assets:
                 self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?)", (run_id, record.sha256))
                 if record.kind == "source":
-                    previous = self.db.execute(
-                        "SELECT value FROM run_sources WHERE run=? AND book=? AND source_key=?",
-                        (run_id, book.id, record.source_key),
-                    ).fetchone()
-                    if previous and json.loads(previous[0])["sha256"] != record.sha256:
-                        raise IntegrityFailure("Completed generation differs from this run's captured source")
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO run_sources VALUES(?,?,?,?)",
-                        (run_id, book.id, record.source_key, record.model_dump_json()),
-                    )
+                    self._record_run_source(run_id, book.id, record)
                 else:
                     previous = self.db.execute(
                         "SELECT value FROM run_covers WHERE run=? AND book=?", (run_id, book.id)
@@ -794,6 +785,13 @@ class Store:
         except ValueError as exc:
             raise IntegrityFailure("Audiobook candidate must be in owned staging") from exc
         safe_path(self.stage(run_id, book.id), rel.as_posix())
+        # Reject invalid inputs before hashing and syncing the whole audiobook.
+        try:
+            check_contents(book, sources, cover, normalization)
+        except ValueError as exc:
+            raise IntegrityFailure("Cannot publish invalid audiobook metadata") from exc
+        for asset in [*sources, *([cover] if cover else [])]:
+            self.file_checks.check(self.asset_path(asset), asset)
         sha, size = hash_file(output)
         if output.stat().st_nlink != 1:
             raise IntegrityFailure("Audiobook candidate must not alias another file")
@@ -820,8 +818,6 @@ class Store:
             )
         except ValueError as exc:
             raise IntegrityFailure("Cannot publish invalid audiobook metadata") from exc
-        for asset in manifest.assets:
-            self.file_checks.check(self.asset_path(asset), asset)
         staging = self.stage(run_id, book.id) / ("generation-" + generation)
         ensure_directory(staging)
         # Consume the owned candidate, preserving its allocation and keeping
@@ -830,7 +826,7 @@ class Store:
         install_without_replacement(output, staging / "audiobook.m4b")
         sync_directory(staging)
         sync_directory(output.parent)
-        write_json(staging / "manifest.json", manifest.model_dump(mode="json", by_alias=True))
+        write_json(staging / "manifest.json", manifest.model_dump(mode="json"))
         sync_directory(staging)
         intent = {
             "id": generation,
@@ -872,7 +868,7 @@ class Store:
         with self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO generations VALUES(?,?,?)",
-                (book, generation, manifest.model_dump_json(by_alias=True)),
+                (book, generation, manifest.model_dump_json()),
             )
             self.db.execute(
                 "INSERT OR REPLACE INTO publication_intents VALUES(?,?,?)",
@@ -1040,7 +1036,7 @@ class Store:
             with self.db:
                 self.db.execute(
                     "INSERT OR IGNORE INTO generations VALUES(?,?,?)",
-                    (book, manifest.generation_id, manifest.model_dump_json(by_alias=True)),
+                    (book, manifest.generation_id, manifest.model_dump_json()),
                 )
                 for record in manifest.assets:
                     self.db.execute(
