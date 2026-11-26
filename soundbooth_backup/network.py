@@ -24,6 +24,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from .transfers import TransferQueue
 
+from .filesystem import replace_file
 from .errors import (
     AuthenticationRequired,
     Cancelled,
@@ -371,7 +372,7 @@ class NetworkClient:
                 )
                 sink.flush()
                 os.fsync(sink.fileno())
-            os.replace(scratch, destination)
+            replace_file(scratch, destination)
             return destination
         except OSError:
             raise StorageFailure("Cannot write the transfer candidate") from None

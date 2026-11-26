@@ -120,6 +120,20 @@ class GuiTests(unittest.TestCase):
         self.app.processEvents()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
+    def test_cli_clipboard_uses_existing_qt_application(self):
+        from soundbooth_backup.cli import _token
+
+        clipboard = QApplication.clipboard()
+        previous = clipboard.text()
+        try:
+            clipboard.setText("synthetic-session-value")
+            self.assertEqual(_token(True), "synthetic-session-value")
+            clipboard.setText("invalid;cookie")
+            with self.assertRaises(ValueError):
+                _token(True)
+        finally:
+            clipboard.setText(previous)
+
     def test_startup_loads_local_library_without_token(self):
         self.window._local_root = None
         self.window._poll()

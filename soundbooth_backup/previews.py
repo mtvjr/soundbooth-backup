@@ -26,7 +26,7 @@ class PreviewCache:
     def read(self, entry: LibraryEntry, *, generation: Path | None = None) -> Preview | None:
         metadata = safe_path(self.root, f"previews/{entry.id}/metadata.json")
         try:
-            value = json.loads(metadata.read_text())
+            value = json.loads(metadata.read_text(encoding="utf-8"))
             if value["entry"] != entry.to_dict():
                 return None
             if generation is not None and value.get("generation") != str(generation):

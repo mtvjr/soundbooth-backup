@@ -7,9 +7,12 @@ from pathlib import Path
 import sys
 import tempfile
 
+from .filesystem import replace_file
 
-def default_download_root() -> Path:
-    return Path.home() / "Downloads" / "Soundbooth Theater"
+
+def default_download_root(downloads: str | Path | None = None) -> Path:
+    directory = Path(downloads) if downloads else Path.home() / "Downloads"
+    return directory / "Soundbooth Theater"
 
 
 class SystemCredentials:
@@ -50,7 +53,7 @@ class PreferencesStore:
     def load(self) -> tuple[dict, str, str]:
         settings, token, warning = {}, "", ""
         try:
-            value = json.loads((self.directory / "settings.json").read_text())
+            value = json.loads((self.directory / "settings.json").read_text(encoding="utf-8"))
             if isinstance(value, dict):
                 settings = value
         except FileNotFoundError:
@@ -70,14 +73,14 @@ class PreferencesStore:
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd, name = tempfile.mkstemp(dir=self.directory, prefix=".settings-")
             try:
-                with os.fdopen(fd, "w") as stream:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
                     json.dump(
                         {"download_root": root, "column_widths": widths, "window_geometry": windows or {}},
                         stream,
                     )
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(name, self.directory / "settings.json")
+                replace_file(name, self.directory / "settings.json")
             finally:
                 Path(name).unlink(missing_ok=True)
         except OSError:

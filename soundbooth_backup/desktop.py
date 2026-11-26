@@ -598,7 +598,7 @@ class DesktopController:
             session = None
             catalog = safe_path(Store(root).root, "library.json")
             try:
-                value = json.loads(catalog.read_text())
+                value = json.loads(catalog.read_text(encoding="utf-8"))
                 entries = tuple(LibraryEntry(**entry) for entry in value["entries"])
                 session = value["session_fingerprint"]
                 if not isinstance(session, str) or len(session) != 64:

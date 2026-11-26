@@ -1,6 +1,6 @@
 """Bounded FFmpeg adapter: exact normalized PCM, one continuous AAC encode.
 
-No source is modified. Every child owns a process group, stderr is continuously
+No source is modified. Child processes are owned, stderr is continuously
 drained, and all pipe waits check cooperative cancellation. Decoder bytes are
 counted before being handed to the encoder; no PCM file or input list is built.
 """
@@ -9,18 +9,20 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-import fcntl
 import json
 import os
 import re
 from pathlib import Path
-import selectors
+import queue
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from typing import Iterator
 
+from .filesystem import install_without_replacement
+from .platform import child_options, open_writer_lock
 from .errors import Cancelled, InvalidMedia, StorageFailure
 from .models import AudioEvidence, AudioSettings, Book, fingerprint
 
@@ -37,16 +39,11 @@ _FILTER = (
 
 @contextmanager
 def _writer(directory: Path):
-    """The inherited flock survives worker SIGKILL while any child is alive.
-
-    Recovery must probe .audio-writer.lock with LOCK_EX | LOCK_NB before
-    touching an abandoned operation directory, and leave it pinned if busy.
-    """
+    """Retain scratch ownership in descendants, including after parent death."""
     descriptor = None
     token = None
     try:
-        descriptor = os.open(directory / ".audio-writer.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        descriptor = open_writer_lock(directory / ".audio-writer.lock")
         token = _WRITER_FDS.set((descriptor,))
         yield
     except OSError as exc:
@@ -65,23 +62,71 @@ def _check(cancel: threading.Event | None) -> None:
 
 
 class _Child:
-    """One owned process group, with bounded and concurrently drained stderr."""
+    """One owned child, with bounded and concurrently drained pipes."""
 
     def __init__(self, args: list[str], *, stdin=False, stdout=False):
         try:
-            self.process = subprocess.Popen(
-                args,
-                stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                stdout=subprocess.PIPE if stdout else subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-                pass_fds=_WRITER_FDS.get(),
-            )
+            with child_options(_WRITER_FDS.get()) as options:
+                self.process = subprocess.Popen(
+                    args,
+                    stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if stdout else subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    **options,
+                )
         except OSError as exc:
             raise InvalidMedia("Audio tool could not be started") from exc
         self.tail = bytearray()
         self._reader = threading.Thread(target=self._drain, daemon=True)
         self._reader.start()
+        self._stopping = threading.Event()
+        self._output: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
+        self._input: queue.Queue[tuple[bytes, threading.Event]] = queue.Queue(maxsize=1)
+        self._pipe_error: OSError | None = None
+        self._pumps = []
+        if stdout:
+            self._pumps.append(threading.Thread(target=self._read_pipe, daemon=True))
+        if stdin:
+            self._pumps.append(threading.Thread(target=self._write_pipe, daemon=True))
+        for pump in self._pumps:
+            pump.start()
+
+    def _offer_output(self, value):
+        while not self._stopping.is_set():
+            try:
+                self._output.put(value, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
+    def _read_pipe(self):
+        assert self.process.stdout is not None
+        try:
+            while not self._stopping.is_set():
+                data = self.process.stdout.read(_CHUNK)
+                if not data:
+                    break
+                self._offer_output(data)
+        except OSError as exc:
+            self._pipe_error = exc
+        finally:
+            self._offer_output(None)
+
+    def _write_pipe(self):
+        assert self.process.stdin is not None
+        while not self._stopping.is_set():
+            try:
+                data, done = self._input.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+            except OSError as exc:
+                self._pipe_error = exc
+                return
+            finally:
+                done.set()
 
     def _drain(self):
         assert self.process.stderr is not None
@@ -106,7 +151,10 @@ class _Child:
 
     def _signal(self, value):
         try:
-            os.killpg(self.process.pid, value)
+            if sys.platform == "win32":
+                self.process.terminate()
+            else:
+                os.killpg(self.process.pid, value)
         except ProcessLookupError:
             pass
         except PermissionError:
@@ -118,13 +166,16 @@ class _Child:
                 pass
 
     def close(self):
+        self._stopping.set()
         if self.process.poll() is None:
             self._signal(signal.SIGTERM)
             try:
                 self.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                self._signal(signal.SIGKILL)
+                self.process.kill()
                 self.process.wait()
+        for pump in self._pumps:
+            pump.join(timeout=2)
         for stream in (self.process.stdin, self.process.stdout):
             if stream:
                 stream.close()
@@ -143,42 +194,32 @@ def _child(args: list[str], **kwargs):
 
 
 def _read_chunks(child: _Child, cancel: threading.Event | None) -> Iterator[bytes]:
-    stream = child.process.stdout
-    assert stream is not None
-    os.set_blocking(stream.fileno(), False)
-    with selectors.DefaultSelector() as selector:
-        selector.register(stream, selectors.EVENT_READ)
-        while True:
-            _check(cancel)
-            if not selector.select(timeout=0.1):
-                continue
-            try:
-                data = os.read(stream.fileno(), _CHUNK)
-            except BlockingIOError:
-                continue
-            if not data:
-                break
-            yield data
+    # Bounded blocking-I/O workers work with anonymous pipes on all three OSes.
+    # The caller remains responsive to cancellation even while a pipe is idle.
+    while True:
+        _check(cancel)
+        try:
+            data = child._output.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if data is None:
+            if child._pipe_error:
+                raise InvalidMedia("Audio output pipe failed") from child._pipe_error
+            break
+        yield data
 
 
 def _write_chunk(child: _Child, data: bytes, cancel: threading.Event | None) -> None:
-    stream = child.process.stdin
-    assert stream is not None
-    view = memoryview(data)
-    with selectors.DefaultSelector() as selector:
-        selector.register(stream, selectors.EVENT_WRITE)
-        while view:
-            _check(cancel)
-            if child.process.poll() is not None:
-                raise InvalidMedia("AAC encoder stopped before receiving all chapters")
-            if not selector.select(timeout=0.1):
-                continue
-            try:
-                view = view[os.write(stream.fileno(), view) :]
-            except BlockingIOError:
-                pass
-            except BrokenPipeError as exc:
-                raise InvalidMedia("AAC encoder rejected audio input") from exc
+    done = threading.Event()
+    _check(cancel)
+    child._input.put((data, done))
+    while not done.wait(timeout=0.1):
+        _check(cancel)
+        if child.process.poll() is not None:
+            raise InvalidMedia("AAC encoder stopped before receiving all chapters")
+    _check(cancel)
+    if child._pipe_error:
+        raise InvalidMedia("AAC encoder rejected audio input") from child._pipe_error
 
 
 def _escape(value: str) -> str:
@@ -392,7 +433,7 @@ class AudioTools:
             ) as child:
                 child.wait(cancel, "Artwork validation")
             _check(cancel)
-            os.link(candidate, destination)
+            install_without_replacement(candidate, destination)
         return destination
 
     def build(
@@ -478,14 +519,13 @@ class AudioTools:
             ]
             with _child(args, stdin=True) as encoder:
                 assert encoder.process.stdin is not None
-                os.set_blocking(encoder.process.stdin.fileno(), False)
                 for source, evidence in zip(sources, evidences, strict=True):
                     if self._frames(source, cancel, encoder) != evidence.frames:
                         raise InvalidMedia("Source decoded frame count changed during build")
                 encoder.process.stdin.close()
                 encoder.wait(cancel, "Continuous AAC encoding")
             _check(cancel)
-            os.link(candidate, output)
+            install_without_replacement(candidate, output)
         return output
 
     def validate_m4b(

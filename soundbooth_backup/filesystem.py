@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 import ctypes
-import fcntl
 import hashlib
 import json
 import os
@@ -14,15 +13,19 @@ import sys
 import threading
 import uuid
 from .errors import IntegrityFailure, StorageFailure
+from .platform import full_sync, move_windows
 
 
 def sync_file(fd):
     os.fsync(fd)
-    if hasattr(fcntl, "F_FULLFSYNC"):
-        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    full_sync(fd)
 
 
 def sync_directory(path):
+    # Windows has no directory-fsync equivalent. File flushes and write-through
+    # moves provide the available persistence guarantees on local volumes.
+    if sys.platform == "win32":
+        return
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(fd)
@@ -40,6 +43,11 @@ def ensure_directory(path):
     sync_directory(path.parent)
 
 
+_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
+}
+
+
 def safe_path(base: Path, relative: str) -> Path:
     p = PurePosixPath(relative)
     if (
@@ -48,6 +56,8 @@ def safe_path(base: Path, relative: str) -> Path:
         or p.is_absolute()
         or any(x in ("", ".", "..") for x in relative.split("/"))
         or "\\" in relative
+        or any(":" in part or part.endswith((" ", ".")) for part in p.parts)
+        or any(part.split(".")[0].upper() in _DEVICE_NAMES for part in p.parts)
     ):
         raise IntegrityFailure("Unsafe relative path")
     base = base.absolute()
@@ -114,7 +124,7 @@ def write_bytes(path, data):
         stream.write(data)
         stream.flush()
         sync_file(stream.fileno())
-    os.replace(temporary, path)
+    replace_file(temporary, path)
     sync_directory(path.parent)
 
 
@@ -141,14 +151,24 @@ def copy_file(source, target):
     sync_directory(target.parent)
 
 
-def install_without_replacement(source, destination):
-    libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
-        result = libc.renamex_np(os.fsencode(source), os.fsencode(destination), 4)  # RENAME_EXCL
-    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+def replace_file(source, destination):
+    if sys.platform == "win32":
+        move_windows(source, destination, replace=True)
     else:
-        raise StorageFailure("Atomic no-replace rename is unsupported")
-    if result:
-        error = ctypes.get_errno()
-        raise StorageFailure(f"Cannot install path without replacement (errno {error})")
+        os.replace(source, destination)
+
+
+def install_without_replacement(source, destination):
+    if sys.platform == "win32":
+        move_windows(source, destination, replace=False)
+    else:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin":
+            result = libc.renamex_np(os.fsencode(source), os.fsencode(destination), 4)  # RENAME_EXCL
+        elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+        else:
+            raise StorageFailure("Atomic no-replace rename is unsupported")
+        if result:
+            error = ctypes.get_errno()
+            raise StorageFailure(f"Cannot install path without replacement (errno {error})")

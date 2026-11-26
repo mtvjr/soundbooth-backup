@@ -44,8 +44,8 @@ from soundbooth_backup.storage import Store
 from soundbooth_backup.bundles import export_bundle
 from soundbooth_backup.manifests import resolve_asset
 
-FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-FFPROBE = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
 
 class DurationPolicyTests(unittest.TestCase):
@@ -146,7 +146,9 @@ class ObservedAudio(AudioTools):
             self.inspections.append((start, time.monotonic()))
 
 
-@unittest.skipUnless(Path(FFMPEG).exists() and Path(FFPROBE).exists(), "FFmpeg tools required")
+@unittest.skipUnless(
+    shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None, "FFmpeg tools required"
+)
 class ServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

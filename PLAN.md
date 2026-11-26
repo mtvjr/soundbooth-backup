@@ -4,13 +4,13 @@ Status: implemented as a separate application after explicit user authorization.
 
 ## Outcome and scope
 
-Build a separate macOS/Linux command-line application that lists the authenticated library, lets the user choose titles, and creates verifiable backups containing original MP3s, descriptive metadata, cover art, and a chaptered M4B. Keep the existing script and its outputs unchanged. No automatic migration, DRM handling, or bulk downloads without an explicit selection.
+Build a separate Windows/Linux/macOS application that lists the authenticated library, lets the user choose titles, and creates verifiable backups containing original MP3s, descriptive metadata, cover art, and a chaptered M4B. Keep the existing script and its outputs unchanged. No automatic migration, DRM handling, or bulk downloads without an explicit selection.
 
 Downloads, chapter verification, and M4B builds may overlap across selected books. Concurrency must remain bounded by network, CPU, and disk budgets. A new result becomes current only after successful validation; interrupted work must not damage an earlier successful backup.
 
 ## Technology decisions
 
-Use Python 3.11+, a maintained synchronous HTTP client, SQLite, FFmpeg, and ffprobe. Python fits the user's macOS and Fedora machines and supports an inspectable local application without a framework. Choose and pin the HTTP library during implementation; prefer understandable code and maintained connection/stream handling over avoiding every dependency.
+Use Python 3.11+, a maintained synchronous HTTP client, SQLite, FFmpeg, and ffprobe. Python supports the targeted desktop operating systems and supports an inspectable local application without a framework. Choose and pin the HTTP library during implementation; prefer understandable code and maintained connection/stream handling over avoiding every dependency.
 
 Use type annotations, immutable dataclasses for validated domain data, explicit configuration objects, and protocols at replaceable boundaries such as HTTP transport, clocks, and external process execution. Validate required semantics at provider boundaries while tolerating unknown optional fields. Use explicit types for frozen book snapshots, verified assets, published generations, and scheduler outcomes; annotations alone are not validation. Ordinary business functions do not need an interface or class merely for consistency. Use unittest with contract tests and real-media integration tests.
 
@@ -30,7 +30,7 @@ Run one embedded scheduler with a small number of workers. Synchronous networkin
 ## User flows
 
 1. `library`: fetch the library once, print numbered entries and stable IDs, and save a credential-free catalog snapshot. `backup --catalog FILE --select '1,3-5'` refers to that exact list rather than potentially changing live numbering.
-2. `backup`: without IDs/catalog, fetch and display a live library and ask for a selection; also support repeated `--book ID` and explicit `--all`. Acquire credentials through a hidden prompt, an environment variable, or macOS clipboard input, never a command-line token argument.
+2. `backup`: without IDs/catalog, fetch and display a live library and ask for a selection; also support repeated `--book ID` and explicit `--all`. Acquire credentials through a hidden prompt, an environment variable, or Qt clipboard input (with the optional GUI dependencies), never a command-line token argument.
 3. `backup`: schedule selected titles through the bounded pipeline below. Defaults remain two seconds between request starts and 2 MiB/s across the single network worker. Keep credentials in memory; do not forward them to artwork hosts or cross-host redirects.
 4. `verify`: check a published manifest, asset hashes, source decodability, and M4B contents without a login or dependence on the job database.
 5. `build`: rebuild an M4B offline from verified originals and saved metadata. Publish a new generation without overwriting originals or an earlier completed generation.
@@ -85,7 +85,7 @@ When no runnable task can free the required capacity, emit `BlockedCapacity` wit
 
 Keep graph descriptions small even for a large selection; do not eagerly enqueue unbounded transfer payloads. Check free space and retain a safety reserve before downloading or encoding. Do not promise overlap when available disk or CPU cannot support it. Exact queue sizes and disk thresholds remain configuration decisions to establish with measurements.
 
-An operating-system root ownership lock covers every root mutation: backup, build, resume, publication/reconciliation, abandon, and cleanup. Offline verification/export take compatible read ownership for their full read/copy lifetime, preventing cleanup races. Only one mutating scheduler owns a root; workers act under that owner. Initially support local macOS/Linux filesystems with tested locking and atomic rename semantics; network-mounted roots require separate qualification rather than an assumed guarantee. Pacing is local to the application; separate backup roots/processes are not a coordinated global server limiter.
+An operating-system root ownership lock covers every root mutation: backup, build, resume, publication/reconciliation, abandon, and cleanup. Offline verification/export take compatible read ownership for their full read/copy lifetime, preventing cleanup races. Only one mutating scheduler owns a root; workers act under that owner. Target local Windows/Linux/macOS filesystems with native locking and atomic rename semantics, qualified separately on each OS; network-mounted roots require separate qualification rather than an assumed guarantee. Pacing is local to the application; separate backup roots/processes are not a coordinated global server limiter.
 
 ## Persistence, identity, and recovery
 
@@ -142,7 +142,7 @@ Cleanup must preview planned changes and account for references from retained ge
 
 Durable installation means more than verifying readable bytes. Before an artifact is treated as installed: finish and close every writer; flush and fsync each required file (including source/cover/M4B bytes and metadata); atomically install on the same filesystem; then fsync the directory entries whose creation, removal, or rename makes it discoverable. Newly created intermediate directories must also be durably linked. CURRENT is written to a new temporary file, flushed/fsynced, renamed, and followed by an fsync of its parent directory. Apply this contract to asset adoption journals/objects, generation directories, CURRENT, and finished export bundles.
 
-Use SQLite WAL mode with synchronous=FULL and foreign_keys=ON; transactions record intent/reference transitions only after their required durable filesystem evidence exists. Request the strongest supported platform flush where appropriate (including macOS full-flush support), and qualify/test the backing filesystem. If required durability primitives fail or are unsupported, do not silently claim durable publication: stop publication and report the unsupported storage guarantee. No claim extends beyond guarantees supplied by the OS/filesystem/storage hardware. Concurrent cleanup never bypasses root ownership or reconciliation.
+Use SQLite WAL mode with synchronous=FULL and foreign_keys=ON; transactions record intent/reference transitions only after their required durable filesystem evidence exists. Request the strongest supported platform flush where appropriate (including macOS full-flush support). Windows flushes file contents and uses write-through moves because directory fsync is unavailable; it does not claim Unix directory-flush durability. Qualify/test the backing filesystem. If required durability primitives fail or are unsupported, do not silently claim durable publication: stop publication and report the unsupported storage guarantee. No claim extends beyond guarantees supplied by the OS/filesystem/storage hardware. Concurrent cleanup never bypasses root ownership or reconciliation.
 
 ## Asset adoption protocol
 

@@ -12,14 +12,9 @@ From this project directory:
 uv run --locked --extra gui soundbooth-backup gui
 ```
 
-From anywhere on this Mac:
+From another directory, add `--project` followed by the path to this checkout.
 
-```bash
-uv run --locked --extra gui --project "/Users/mtvjr/source/soundbooth-backup" \
-  soundbooth-backup gui
-```
-
-The GUI uses **PySide6/Qt**, not a browser or local web server. The optional `gui` extra installs Qt Essentials (no WebEngine/browser modules); ordinary CLI commands do not need it. A pip installation can use `python -m pip install '.[gui]'` instead.
+The GUI uses **PySide6/Qt**, not a browser or local web server. The optional `gui` extra installs Qt Essentials (no WebEngine/browser modules); ordinary CLI commands do not need it. A pip installation can use `python -m pip install ".[gui]"` instead.
 
 1. The library opens from saved information in the selected download folder, without contacting the website. All saved purchases appear, including seasons with no backups; audiobook-file verification runs afterward and cannot remove the saved purchase list if it fails. On the first run, paste your session-token value and click **Refresh Library** to fetch your purchases. The check/X beside the field updates on every edit; hover over it for the validation message. A valid format does not prove the session is active. A known website rejection marks that cookie with a red X; refreshing with a working session clears the rejection.
 2. Choose the backup folder with the native folder picker, or finish editing a typed path to apply it. Typing alone does not change the active folder. Select titles using the checkboxes; filtering preserves selections, including hidden rows. **Select visible** adds matching titles; **Select none** clears all selections.
@@ -50,42 +45,37 @@ Series/season groups roll up all participating books, including filtered or coll
 
 A new backup verifies and reuses an existing completed generation when its metadata, source descriptors, artwork policy, and encoding settings match and the finished M4B still matches its recorded size and SHA-256. Original chapter bytes are not required for reuse, even after cache cleanup. It shows **Checking**, then **Reused** with an information icon, without downloading or encoding again. Continuing a partly finished book reports **Completed** after it builds; files previously built by that same run also remain **Completed**. Back up selected uses one native QToolButton in MenuButtonPopup mode with a QAction for its primary command. The primary action is disabled when no checked book needs backup, while the native menu remains available for replacement. The arrow beside Back up selected remains available for downloaded checked books. Choose **Replace Backups 🗑️** to confirm a fresh replacement of all checked books, including completed ones. Each replacement starts with a counted Clear cache task before Fetch metadata; it removes that book’s existing generated files and audio cache while preserving library metadata, cover previews, and unrelated books. A completed clear task is retained across recovery and never reruns simply because the backup resumes. The replace/refresh request is not stored as a run setting. Existing files are removed before the new download succeeds, as the confirmation explains.
 
-The initial GUI download folder is `~/Downloads/Soundbooth Theater`. Your selected folder and column widths are saved in `settings.json` under the OS app-data directory: `~/Library/Application Support/Soundbooth Backup` on macOS, `%LOCALAPPDATA%/Soundbooth Backup` on Windows, or `$XDG_DATA_HOME/Soundbooth Backup` (normally `~/.local/share/Soundbooth Backup`) on Linux. `gui --root PATH` overrides the remembered folder.
+The initial GUI download folder is `Soundbooth Theater` inside your OS-configured Downloads folder. The `.soundbooth` metadata folder uses the Windows Hidden attribute on Windows and its dot-prefixed name on macOS/Linux. Your selected folder and column widths are saved in `settings.json` under the OS app-data directory: `~/Library/Application Support/Soundbooth Backup` on macOS, `%LOCALAPPDATA%/Soundbooth Backup` on Windows, or `$XDG_DATA_HOME/Soundbooth Backup` (normally `~/.local/share/Soundbooth Backup`) on Linux. `gui --root PATH` overrides the remembered folder.
 
 The GUI saves the session cookie separately in the OS credential store (macOS Keychain, Windows Credential Locker, or Linux Secret Service), under service **Soundbooth Backup**, account **session-token**. It never writes the cookie into settings JSON or the download folder. If credential storage is unavailable, a message explains that the session remains in memory only. Clear the cookie field to remove the saved cookie; incomplete/invalid edits do not overwrite a saved cookie. Your OS may ask to unlock or authorize credential-store access.
 
 Refresh Library updates the cached purchase list in `.soundbooth/library.json`. It saves descriptive entries and a session fingerprint, never the cookie itself. Existing local backups remain discoverable without a saved catalog. If you replace the cookie, refresh the library before starting a new selection; continuation uses the frozen run. Foreground operations are serialized. The separate preview worker shares the paced network lane, while verification and encoding run concurrently.
 
-Delete Selected and Clear cache are available in the GUI. Advanced run abandonment and retention-policy cleanup remain CLI operations. It is launched from the command line rather than distributed as a signed standalone macOS app.
+Delete Selected and Clear cache are available in the GUI. Advanced run abandonment and retention-policy cleanup remain CLI operations. Launch it from the command line; standalone installers are not provided yet.
 
-## Start on your Mac
+## Install and run on Windows, Linux, or macOS
 
-Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), and FFmpeg/ffprobe. FFmpeg is already installed on the Mac used for development. On another Mac with Homebrew, `brew install ffmpeg` provides both tools. The implementation targets local macOS/Linux filesystems; network-mounted backup roots are not qualified.
+Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), and both `ffmpeg` and `ffprobe` on your PATH. Install FFmpeg through your preferred system package manager or distribution, then confirm `ffmpeg -version` and `ffprobe -version` work in the same terminal used to launch the application. The GUI also requires a desktop session. Linux credential persistence requires an available Secret Service; otherwise the cookie stays in memory.
 
-Open Terminal in this directory, or first run:
+Open a terminal in this checkout and run:
 
-```bash
-cd "/Users/mtvjr/source/soundbooth-backup"
+```sh
+uv run --locked --extra gui soundbooth-backup gui
 ```
 
-Run the command below after copying your session token. It presents a numbered library selection; enter `1,3-5`, `all`, or press Enter to cancel:
+For a numbered library selection in the terminal:
 
-```bash
-uv run --locked soundbooth-backup backup \
-  --clipboard \
-  --root ~/source/Soundbooth-Backup
+```sh
+uv run --locked --extra gui soundbooth-backup backup --clipboard --root "./backups"
 ```
 
-The first run installs the locked Python dependencies. The new root above is separate from the old `~/source/Soundbooth` downloads. You can choose another new root.
+The first run installs the locked dependencies. `--clipboard` uses Qt's system clipboard and requires the `gui` extra on all platforms. Without it, omit `--clipboard` for a hidden prompt, or set `SOUNDBOOTH_SESSION_TOKEN` in the process environment. Do not put credentials in command-line arguments. A CLI-only installation needs no Qt.
 
-From any directory, the equivalent is:
+Alternatively, create a virtual environment with Python 3.11+ and run `python -m pip install ".[gui]"` inside it (`python -m pip install .` for CLI only). Then invoke `soundbooth-backup` directly. `python -m soundbooth_backup` is also supported.
 
-```bash
-uv run --locked --project "/Users/mtvjr/source/soundbooth-backup" \
-  soundbooth-backup backup --clipboard --root ~/source/Soundbooth-Backup
-```
+File ownership uses Portalocker. Windows filesystem operations use pywin32, installed automatically only on Windows; the application does not maintain its own Windows C bindings.
 
-Alternatively, create a virtual environment with Python 3.11+ and `python -m pip install .` inside it. Then invoke `soundbooth-backup` directly. `python -m soundbooth_backup` is also supported in an environment with the dependencies installed.
+Use a local backup filesystem. Native file locking protects ownership; finished files are moved into place without overwriting an existing destination. On Windows, publication uses write-through moves and flushed file contents; directory fsync is unavailable, so power-loss durability is not identical to Unix. Network shares and removable filesystems have not been qualified. The test workflow covers Windows, Linux, and macOS; a passing local Mac test run alone does not establish Windows/Linux support.
 
 ## Get the session token
 
@@ -95,18 +85,18 @@ This is a login session token, not an API key.
 2. Open your browser’s developer tools.
 3. Find **Cookies → soundbooth.app** under **Storage** or **Application**, depending on your browser.
 4. Copy the **Value** of `__Secure-authjs.session-token`, without its name or other cookies.
-5. Run with `--clipboard`. This avoids macOS's input-length problem with long hidden password prompts.
+5. Run with `--clipboard` (with the `gui` extra installed), or paste the value into the GUI cookie field.
 
 Keep the token private and clear the clipboard afterward. CLI tokens stay in memory; the GUI remembers its cookie in the OS credential store as described above. Tokens are excluded from catalogs, manifests, and the job database. Cross-host redirects and public artwork requests do not receive the session cookie.
 
-On Linux, omit `--clipboard` for a hidden prompt, or supply `SOUNDBOOTH_SESSION_TOKEN` through the process environment. Do not include a token as a command-line argument. An expired session requires a new token when resuming network work.
+An expired session requires a new token when resuming network work.
 
 ## Review and pin a selection
 
 List titles without fetching audio or requiring FFmpeg:
 
 ```bash
-uv run --locked soundbooth-backup library --clipboard --save catalog.json
+uv run --locked --extra gui soundbooth-backup library --clipboard --save catalog.json
 ```
 
 A catalog saves descriptive library entries and their stable IDs, without credentials or listening progress. The destination must not exist, so an earlier pinned catalog is not silently overwritten.
@@ -114,21 +104,17 @@ A catalog saves descriptive library entries and their stable IDs, without creden
 Download against those exact numbers:
 
 ```bash
-uv run --locked soundbooth-backup backup \
-  --clipboard --catalog catalog.json --select '1,3-5' \
-  --root ~/source/Soundbooth-Backup
+uv run --locked --extra gui soundbooth-backup backup --clipboard --catalog catalog.json --select '1,3-5' --root "./backups"
 ```
 
 Other explicit selections:
 
 ```bash
 # Stable IDs; repeat --book for several titles.
-uv run --locked soundbooth-backup backup --clipboard \
-  --book BOOK_ID --book ANOTHER_BOOK_ID --root ~/source/Soundbooth-Backup
+uv run --locked --extra gui soundbooth-backup backup --clipboard --book BOOK_ID --book ANOTHER_BOOK_ID --root "./backups"
 
 # Every title in this pinned catalog.
-uv run --locked soundbooth-backup backup --clipboard \
-  --catalog catalog.json --all --root ~/source/Soundbooth-Backup
+uv run --locked --extra gui soundbooth-backup backup --clipboard --catalog catalog.json --all --root "./backups"
 ```
 
 The provider reads an undocumented player format. It rejects recognizable malformed or partial records, but reports overall library completeness as **unknown**. Check the displayed selection against your library; this is not a supported publisher export API.
@@ -183,8 +169,7 @@ Defaults:
 For slower transfers:
 
 ```bash
-uv run --locked soundbooth-backup backup --clipboard \
-  --root ~/source/Soundbooth-Backup --request-interval 5 --mib-per-second 1
+uv run --locked --extra gui soundbooth-backup backup --clipboard --root "./backups" --request-interval 5 --mib-per-second 1
 ```
 
 Resource flags: `--max-asset-mib`, `--backlog-mib`, `--backlog-count`, and `--safety-mib`. Keep the safety reserve unless testing small isolated fixtures. If capacity cannot be freed by runnable work, the run exits resumably with a capacity explanation instead of waiting forever. Only one mutating application may own a root at a time; separate roots do not share one global rate limiter.
@@ -194,9 +179,8 @@ Resource flags: `--max-asset-mib`, `--backlog-mib`, `--backlog-count`, and `--sa
 On failure, the application prints a run ID. Inspect runs and resume:
 
 ```bash
-uv run --locked soundbooth-backup status --root ~/source/Soundbooth-Backup
-uv run --locked soundbooth-backup resume \
-  --clipboard --root ~/source/Soundbooth-Backup --run RUN_ID
+uv run --locked --extra gui soundbooth-backup status --root "./backups"
+uv run --locked --extra gui soundbooth-backup resume --clipboard --root "./backups" --run RUN_ID
 ```
 
 Status shows age and the bytes pinned by resumable work. Ctrl-C stops admission, cancels/reaps workers, and leaves completed generations available. Published titles in a partially successful run are verified and retained rather than rebuilt on resume. Verified sources and captured cover art are frozen per run, even if another backup later refreshes the same provider IDs.
@@ -210,7 +194,7 @@ Changed chapter identities/order or known source descriptors during URL refresh 
 Verify a managed generation directory or its manifest:
 
 ```bash
-uv run --locked soundbooth-backup verify "/path/to/generation/manifest.json"
+uv run --locked --extra gui soundbooth-backup verify "/path/to/generation/manifest.json"
 ```
 
 Verify checks the finished M4B checksum, fully decodes its audio, and validates AAC format, embedded tags/artwork, chapter names/times, and duration against captured measurements. It does not need the original chapter cache. Full source verification is performed before a newly built M4B is published. A checksum protects against changes since capture, not independent publisher authenticity or malicious rewriting of both files and manifests.
@@ -224,8 +208,7 @@ The advanced archive export/rebuild utilities below require original assets to s
 Export an existing full generation as a self-contained directory at a new destination:
 
 ```bash
-uv run --locked soundbooth-backup export \
-  --root ~/source/Soundbooth-Backup --book BOOK_ID --to /path/to/portable-book
+uv run --locked --extra gui soundbooth-backup export --root "./backups" --book BOOK_ID --to /path/to/portable-book
 ```
 
 You can choose `--generation GENERATION_ID` instead of the default `current`. Exports copy all referenced originals, cover art, M4B, metadata, and provenance, verify copied hashes, and install atomically without merging into an existing destination. Internal paths remain relative. Move the entire export directory as your portable backup.
@@ -233,9 +216,8 @@ You can choose `--generation GENERATION_ID` instead of the default `current`. Ex
 Verify and rebuild a moved export without the original root/database or a Soundbooth login:
 
 ```bash
-uv run --locked soundbooth-backup verify /path/to/portable-book
-uv run --locked soundbooth-backup build \
-  --from-export /path/to/portable-book --root /path/to/new-managed-root
+uv run --locked --extra gui soundbooth-backup verify /path/to/portable-book
+uv run --locked --extra gui soundbooth-backup build --from-export /path/to/portable-book --root /path/to/new-managed-root
 ```
 
 `build --from` also accepts a managed generation. It imports verified assets or reuses matching captures, then publishes a new generation. Failed offline builds use `resume --root ROOT --run RUN_ID` without a token. Keep the source bundle available until import/build has completed; a publication already finalized before interruption is recovered without needing the bundle again.
@@ -245,14 +227,14 @@ uv run --locked soundbooth-backup build \
 Per-book Cleanup automatically removes that book’s disposable working files and original chapter cache after its M4B is verified and published. Metadata, covers, completed M4Bs, and unfinished work’s required source bytes are retained. Separate historical-generation retention cleanup is explicit. The cleanup policy keeps current and previous successfully current generations, plus all sources and completed generations needed by resumable runs.
 
 ```bash
-uv run --locked soundbooth-backup cleanup --root ~/source/Soundbooth-Backup --dry-run
-uv run --locked soundbooth-backup cleanup --root ~/source/Soundbooth-Backup --apply
+uv run --locked --extra gui soundbooth-backup cleanup --root "./backups" --dry-run
+uv run --locked --extra gui soundbooth-backup cleanup --root "./backups" --apply
 ```
 
 To release abandoned work before explicit cleanup:
 
 ```bash
-uv run --locked soundbooth-backup abandon --root ~/source/Soundbooth-Backup --run RUN_ID
+uv run --locked --extra gui soundbooth-backup abandon --root "./backups" --run RUN_ID
 ```
 
 Abandonment releases resumability pins; it does not itself remove published generations. Lost/corrupt database state is reconstructed conservatively from artifacts, and cleanup is disabled when lost pending references cannot be established safely. A busy inherited audio-writer lock blocks mutation until the old writer has stopped; do not bypass it by deleting the lock file.

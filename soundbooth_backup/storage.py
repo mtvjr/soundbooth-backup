@@ -4,7 +4,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from collections.abc import Iterator
 from dataclasses import replace
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +13,7 @@ import sqlite3
 import time
 import unicodedata
 import uuid
+from .platform import hide_directory, lock_fd, open_writer_lock
 from .errors import IntegrityFailure, OwnershipError, StorageFailure
 from .models import Asset, Book, identifier
 from .layout import BackupLayout
@@ -101,11 +101,12 @@ class Store:
         fd = os.open(lock_path, flags, 0o600)
         try:
             try:
-                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                lock_fd(fd, exclusive=exclusive)
             except BlockingIOError as exc:
                 raise OwnershipError("Backup root is in use by another operation") from exc
             self._owned, self._exclusive = True, exclusive
             if exclusive:
+                hide_directory(self.root)
                 self.initialize()
             yield self
         finally:
@@ -114,7 +115,6 @@ class Store:
                 self._connection = None
             self._owned = self._exclusive = False
             self.file_checks.clear()
-            fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     def _require(self, write=True):
@@ -186,15 +186,13 @@ class Store:
     def _check_orphan_writers(self):
         for path in (self.root / "staging").glob("**/.audio-writer.lock"):
             safe_path(self.root, path.relative_to(self.root).as_posix())
-            fd = os.open(path, os.O_RDONLY)
             try:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise OwnershipError(
-                        "An orphan audio writer is still active; root mutation is blocked"
-                    ) from exc
-            finally:
+                fd = open_writer_lock(path)
+            except BlockingIOError as exc:
+                raise OwnershipError(
+                    "An orphan audio writer is still active; root mutation is blocked"
+                ) from exc
+            else:
                 os.close(fd)
 
     def create_run(self, books: list[Book], settings: dict) -> str:
@@ -543,7 +541,7 @@ class Store:
             "asset": asset.to_dict(),
             "scratch": path.relative_to(self.root).as_posix(),
         }
-        with path.open("rb") as stream:
+        with path.open("r+b") as stream:
             sync_file(stream.fileno())
         sync_directory(path.parent)
         write_json(self.root / "adoptions" / (operation + ".json"), journal)
@@ -563,15 +561,9 @@ class Store:
         elif scratch.exists():
             self.file_checks.check(scratch, asset.to_dict())
             ensure_directory(destination.parent)
-            # Both paths are inside this root on the same filesystem. Linking
-            # installs exclusively without allocating a second full asset; the
-            # owned scratch name is removed only after the database commit.
-            # Replay accepts either name after interruption. Never copy here:
-            # a second full asset would exceed the transfer's reservation.
-            try:
-                os.link(scratch, destination, follow_symlinks=False)
-            except FileExistsError:
-                self.file_checks.check(destination, asset.to_dict())
+            # Move exclusively without allocating a second full asset. Journal
+            # replay accepts either name if interrupted before the database commit.
+            install_without_replacement(scratch, destination)
             sync_directory(destination.parent)
         else:
             self.warnings.append("Adoption candidate missing; run remains resumable")
@@ -804,7 +796,7 @@ class Store:
         sha, size = hash_file(output)
         if output.stat().st_nlink != 1:
             raise IntegrityFailure("Audiobook candidate must not alias another file")
-        with output.open("rb") as stream:
+        with output.open("r+b") as stream:
             sync_file(stream.fileno())
         generation = uuid.uuid4().hex
         previous = self.current(book.id)

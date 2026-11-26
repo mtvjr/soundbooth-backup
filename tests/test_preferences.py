@@ -16,6 +16,9 @@ class PreferencesTests(unittest.TestCase):
         self.credentials.load.return_value = "saved-secret"
         self.store = PreferencesStore(self.directory, self.credentials)
 
+    def test_default_download_root_uses_configured_downloads_folder(self):
+        self.assertEqual(default_download_root(self.directory), self.directory / "Soundbooth Theater")
+
     def test_default_download_folder(self):
         self.assertEqual(default_download_root(), Path.home() / "Downloads" / "Soundbooth Theater")
 

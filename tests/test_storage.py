@@ -1,5 +1,5 @@
+from soundbooth_backup.platform import open_writer_lock
 import json
-import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -507,7 +507,10 @@ class StorageTests(unittest.TestCase):
         real = destination / source["relative_path"]
         outside = self.base / "outside"
         real.rename(outside)
-        real.symlink_to(outside)
+        try:
+            real.symlink_to(outside)
+        except OSError:
+            self.skipTest("Creating symbolic links is unavailable for this user")
         with self.assertRaises(IntegrityFailure):
             verify_files(destination)
         real.unlink()
@@ -674,9 +677,8 @@ class StorageTests(unittest.TestCase):
             run = store.create_run([self.book], {})
             lock_path = store.stage(run, "b1") / ".audio-writer.lock"
             lock_path.touch()
-        fd = os.open(lock_path, os.O_RDWR)
+        fd = open_writer_lock(lock_path)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(OwnershipError):
                 with Store(self.root).lock():
                     pass

@@ -9,12 +9,12 @@ import os
 from pathlib import Path
 import re
 import signal
-import subprocess
 import sys
 import tempfile
 import threading
 
 from .audio import AudioTools
+from .filesystem import install_without_replacement
 from .errors import BackupError, Cancelled, IntegrityFailure
 from .jobs import BudgetSettings
 from .models import AudioSettings, LibraryEntry, fingerprint
@@ -67,7 +67,9 @@ def save_catalog(path: Path, entries: list[LibraryEntry]):
             stream.flush()
             os.fsync(stream.fileno())
         # Catalog export never overwrites an existing pinned selection.
-        os.link(temporary, path)
+        if path.exists():
+            raise FileExistsError(path)
+        install_without_replacement(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -102,11 +104,16 @@ def _interruptible_prompt():
 def _token(clipboard: bool) -> str:
     value: str | None
     if clipboard:
-        if sys.platform != "darwin":
-            raise ValueError("--clipboard is available only on macOS")
-        value = subprocess.run(
-            ["/usr/bin/pbpaste"], check=True, capture_output=True, text=True
-        ).stdout.strip()
+        try:
+            from PySide6.QtGui import QGuiApplication
+        except ImportError as exc:
+            raise ValueError(
+                "Clipboard access requires the gui extra; alternatively set SOUNDBOOTH_SESSION_TOKEN"
+            ) from exc
+        application = QGuiApplication.instance() or QGuiApplication([])
+        if not isinstance(application, QGuiApplication):
+            raise ValueError("Clipboard access requires a graphical application")
+        value = application.clipboard().text().strip()
     else:
         value = os.environ.get("SOUNDBOOTH_SESSION_TOKEN")
         if not value:
@@ -145,7 +152,7 @@ def parser() -> argparse.ArgumentParser:
 
     def network(command):
         command.add_argument(
-            "--clipboard", action="store_true", help="macOS: read session token from clipboard"
+            "--clipboard", action="store_true", help="Read session token from clipboard (requires gui extra)"
         )
         command.add_argument("--request-interval", type=float, default=2.0)
         command.add_argument("--mib-per-second", type=float, default=2.0)
@@ -391,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     except Cancelled:
         print("Cancelled; completed backups remain available.", file=sys.stderr)
         return 130
-    except (BackupError, ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+    except (BackupError, ValueError, KeyError, OSError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

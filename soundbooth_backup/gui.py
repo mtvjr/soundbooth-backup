@@ -354,7 +354,14 @@ def launch(
 
     existing = QApplication.instance()
     app = existing or QApplication([])
-    controller = DesktopController(root or default_download_root(), ffmpeg, ffprobe)
+    controller = DesktopController(
+        root
+        or default_download_root(
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        ),
+        ffmpeg,
+        ffprobe,
+    )
     window = MainWindow(controller, create_preferences(), root_override=root is not None)
     window.show()
     if external_cancel is not None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 from contextlib import ExitStack
-import fcntl
 import hashlib
 import json
 import math
@@ -17,12 +16,13 @@ import time
 import unittest
 from unittest.mock import patch
 
+from soundbooth_backup.platform import open_writer_lock
 from soundbooth_backup.audio import AudioTools, _child, _read_chunks, _writer
 from soundbooth_backup.errors import Cancelled, InvalidMedia
 from soundbooth_backup.models import AudioEvidence, Book, Chapter
 
-FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-FFPROBE = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
 
 class AudioIdentityTests(unittest.TestCase):
@@ -56,7 +56,9 @@ class AudioIdentityTests(unittest.TestCase):
         self.assertNotEqual(first.normalization, runtime_changed.normalization)
 
 
-@unittest.skipUnless(Path(FFMPEG).exists() and Path(FFPROBE).exists(), "FFmpeg tools required")
+@unittest.skipUnless(
+    shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None, "FFmpeg tools required"
+)
 class AudioTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="audio-test-")
@@ -270,17 +272,11 @@ class AudioTests(unittest.TestCase):
                 )
             # The owner descriptor is closed; only FFmpeg now owns the lock.
             time.sleep(0.05)
-            fd = os.open(self.root / ".audio-writer.lock", os.O_RDWR)
-            try:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally:
+            with self.assertRaises(BlockingIOError):
+                fd = open_writer_lock(self.root / ".audio-writer.lock")
                 os.close(fd)
-        fd = os.open(self.root / ".audio-writer.lock", os.O_RDWR)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finally:
-            os.close(fd)
+        fd = open_writer_lock(self.root / ".audio-writer.lock")
+        os.close(fd)
 
     def test_cancelled_build_reaps_and_removes_partial_output(self):
         source = self.tone(duration=0.3)

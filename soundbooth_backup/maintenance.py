@@ -156,7 +156,7 @@ def delete_selected(store, entries, *, preserve_run: str | None = None) -> int:
             store.db.execute("DELETE FROM assets WHERE sha=?", (sha,))
     index = safe_path(store.root, "downloads.json")
     if index.exists():
-        links = json.loads(index.read_text())
+        links = json.loads(index.read_text(encoding="utf-8"))
         write_json(index, {key: value for key, value in links.items() if key not in ids})
     return len(ids)
 
