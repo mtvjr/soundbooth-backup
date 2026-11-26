@@ -32,7 +32,6 @@ from .manifests import read_manifest, resolve_record
 from .filesystem import write_json, safe_path
 from .previews import Preview, PreviewCache, MAX_COVER_BYTES
 from .transfers import TransferQueue
-from .maintenance import clear_cache, delete_selected
 
 
 @dataclass(frozen=True)
@@ -192,17 +191,10 @@ class DesktopController:
         token = self._token(token)
         settings = network or NetworkSettings()
         root = Path(root or self.root).expanduser().absolute()
+        self.change_root(root)
         with self._lock:
             if self._busy:
                 raise OwnershipError("Another operation is active")
-            self._entries, self._catalog_session = (), None
-            self._detail_id, self._detail_book = "", None
-            self._detail_cover, self._detail_error = b"", ""
-            self._detail_cache.clear()
-            self._durations.clear()
-            self._preview_errors.clear()
-            self._preview_key = None
-            self._preview_message = ""
 
         def operation():
             with NetworkClient(token, settings, cancel=self._cancel, coordinator=self._transfers) as client:
@@ -221,10 +213,14 @@ class DesktopController:
                 self._set_inventory(local)
                 self._entries = tuple(entries)
                 self._catalog_session = session
+                self._preview_key = None
+                self._preview_errors.clear()
+                self._detail_cache.clear()
+                self._detail_id, self._detail_book, self._detail_cover = "", None, b""
+                self._detail_error = ""
             return f"Loaded {len(entries)} titles. Library completeness is unknown; check your selection."
 
         self._start("loading library", operation, token, ())
-        self.root = root
 
     def _update_progress(self, rows: tuple[BookProgress, ...]):
         with self._lock:
@@ -247,12 +243,23 @@ class DesktopController:
             if book_id != self._preview_selected:
                 self._preview_selected = book_id
                 if book_id not in self._detail_cache:
-                    self._preview_key = None
+                    entry = next((entry for entry in self._entries if entry.id == book_id), None)
+                    if entry is not None:
+                        self._preview_executor.submit(self._load_cached_preview, self.root, entry)
             self.show_cached_details(book_id)
             if book_id in self._preview_errors and book_id not in self._detail_cache:
                 self._detail_id, self._detail_book, self._detail_cover = book_id, None, b""
                 self._detail_error = self._preview_errors[book_id]
         self._transfers.wake()
+
+    def _load_cached_preview(self, root, entry):
+        preview = PreviewCache(root).read(entry)
+        if preview is not None:
+            with self._lock:
+                if self.root == root and entry in self._entries:
+                    self._cache_preview(entry.id, preview.book, preview.cover)
+                    if self._preview_selected == entry.id:
+                        self.show_cached_details(entry.id)
 
     def prefetch_library(self, token: str = "", network: NetworkSettings | None = None):
         """Scan all purchases without occupying the foreground-operation slot."""
@@ -262,7 +269,12 @@ class DesktopController:
                 return
             if self._preview_future is not None and not self._preview_future.done():
                 return
-            authorized = bool(token) and hashlib.sha256(token.encode()).hexdigest() == self._catalog_session
+            fingerprint = hashlib.sha256(token.encode()).hexdigest() if token else None
+            authorized = (
+                bool(fingerprint)
+                and fingerprint == self._catalog_session
+                and fingerprint != self._authentication_failure
+            )
             local = {row.entry.id: row.manifest for row in self._local_backups if row.manifest}
             key = (
                 self.root,
@@ -288,13 +300,24 @@ class DesktopController:
         pending = list(entries)
         completed: set[str] = set()
 
+        active_entry = None
+
         def priority():
-            # No controller lock here: the transfer queue owns its own condition.
-            return 0 if any(entry.id == self._preview_selected for entry in pending) else 20
+            # Selection can change while a request is queued. Finish the current
+            # metadata task, then select the highlighted pending book next.
+            selected = self._preview_selected
+            return (
+                0
+                if (active_entry and active_entry.id == selected)
+                or any(entry.id == selected for entry in pending)
+                else 20
+            )
 
         def next_entry():
+            nonlocal active_entry
             selected = next((entry for entry in pending if entry.id == self._preview_selected), pending[0])
             pending.remove(selected)
+            active_entry = selected
             return selected
 
         def accept(entry, preview):
@@ -343,10 +366,12 @@ class DesktopController:
                 token, settings, cancel=self._preview_cancel, coordinator=self._transfers
             ) as client:
                 provider = SoundboothProvider(client)
+                client.priority = priority
                 while pending and not self._preview_cancel.is_set() and not self._preview_pause.is_set():
                     if self.root != root or self._entries != entries:
                         return
-                    with self._transfers.slot(priority, self._preview_cancel):
+                    active_entry = None
+                    with client.task(priority):
                         if self._preview_pause.is_set():
                             return
                         entry = next_entry()
@@ -426,97 +451,6 @@ class DesktopController:
             )
         return f"Finished: {len(report.outputs)} book(s) backed up."
 
-    def load_details(self, token: str, book_id: str, network: NetworkSettings | None = None):
-        local = next(
-            (row for row in self.snapshot().local_backups if row.entry.id == book_id and row.manifest), None
-        )
-        if local:
-            with self._lock:
-                if self._busy:
-                    raise OwnershipError("Wait for the active operation before loading details.")
-                if self.show_cached_details(book_id):
-                    return
-
-            def local_operation():
-                assert local.manifest is not None
-                with manifest_ownership(local.manifest):
-                    manifest = read_manifest(local.manifest)
-                    book = manifest.book
-                    cover = manifest.cover
-                    artwork = (
-                        resolve_record(local.manifest, manifest, cover).read_bytes()
-                        if cover and cover.size <= MAX_COVER_BYTES
-                        else b""
-                    )
-                with self._lock:
-                    self._detail_id, self._detail_book, self._detail_cover, self._detail_error = (
-                        book_id,
-                        book,
-                        artwork,
-                        "",
-                    )
-                    self._cache_preview(book_id, book, artwork)
-                return f"Loaded saved metadata: {book.title}"
-
-            self._start("loading saved book details", local_operation)
-            return
-        token = self._token(token)
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("The desktop controller is closed")
-            if hashlib.sha256(token.encode()).hexdigest() != self._catalog_session:
-                raise ValueError("Refresh Library with this session before viewing book details.")
-            entry = next((e for e in self._entries if e.id == book_id), None)
-            if entry is None:
-                raise ValueError("Select a book from the loaded library.")
-            if self._busy:
-                raise OwnershipError("Wait for the active operation before loading details.")
-            cached = self._detail_cache.get(book_id)
-            if cached is not None:
-                self._detail_cache.move_to_end(book_id)
-                self._detail_id = book_id
-                self._detail_book, self._detail_cover = cached
-                self._detail_error = ""
-                return
-
-        def operation():
-            with self._lock:
-                self._detail_id = book_id
-                self._detail_book, self._detail_cover, self._detail_error = None, b"", ""
-            try:
-                with NetworkClient(
-                    token, network or NetworkSettings(), cancel=self._cancel, coordinator=self._transfers
-                ) as client:
-                    remote = SoundboothProvider(client).book(book_id, entry=entry)
-                    with self._lock:
-                        self._detail_book = remote.book
-                    if remote.cover_url:
-                        try:
-                            cover = client.bytes(
-                                remote.cover_url,
-                                authenticated=False,
-                                expected_types=("image/jpeg", "image/png", "image/webp"),
-                                max_bytes=8 * 1024 * 1024,
-                            )
-                            with self._lock:
-                                self._detail_cover = cover
-                        except BackupError as exc:
-                            if isinstance(exc, Cancelled):
-                                raise
-                            with self._lock:
-                                self._detail_error = "Cover unavailable: " + self._safe(str(exc))
-            except BackupError as exc:
-                with self._lock:
-                    self._detail_error = self._safe(str(exc))
-                raise
-            with self._lock:
-                # Failed artwork remains retryable; complete previews use an LRU bounded by count and bytes.
-                if not self._detail_error:
-                    self._cache_preview(book_id, remote.book, self._detail_cover)
-            return f"Loaded details: {entry.title}"
-
-        self._start("loading book details", operation, token)
-
     def backup(
         self,
         token: str,
@@ -529,6 +463,7 @@ class DesktopController:
         options = options or Options()
         settings = network or NetworkSettings()
         root = Path(root).expanduser().absolute()
+        self.change_root(root)
         with self._lock:
             if hashlib.sha256(token.encode()).hexdigest() != self._catalog_session:
                 raise ValueError("Your session changed. Refresh Library before selecting books.")
@@ -543,7 +478,6 @@ class DesktopController:
             token,
             tuple(BookProgress(e.id) for e in entries),
         )
-        self.root = root
 
     def _backup_entries(self, token, entries, root, options, settings, on_progress=None):
         with NetworkClient(token, settings, cancel=self._cancel, coordinator=self._transfers) as client:
@@ -602,6 +536,7 @@ class DesktopController:
 
     def refresh_local(self, root: Path):
         root = Path(root).expanduser().absolute()
+        self.change_root(root)
 
         def operation():
             entries: tuple[LibraryEntry, ...] = ()
@@ -641,29 +576,24 @@ class DesktopController:
             return message
 
         self._start("checking local backups", operation, book_progress=())
-        self.root = root
 
     def change_root(self, root: Path) -> None:
-        with self._lock:
-            if not self._busy:
-                root = Path(root).expanduser().absolute()
-                if self.root != root:
-                    self.root = root
-                    self._local_backups = ()
-                    self._book_progress = ()
-                    self._detail_cache.clear()
-                    self._durations.clear()
-                    self._preview_errors.clear()
-                    self._preview_key = None
-                    self._preview_message = ""
-                    self._detail_id, self._detail_book, self._detail_cover = "", None, b""
-
-    def resume(self, token: str, run_id: str, root: Path, network: NetworkSettings | None = None):
         root = Path(root).expanduser().absolute()
-        settings = network or NetworkSettings()
-        token = token.strip()
-        self._start("resuming", lambda: self._resume_run(token, run_id, root, settings), token, ())
-        self.root = root
+        with self._lock:
+            if self.root == root:
+                return
+            if self._busy:
+                raise OwnershipError("Wait for the active operation before changing folders.")
+            self.root = root
+            self._local_backups = ()
+            self._book_progress = ()
+            self._outputs = ()
+            self._detail_cache.clear()
+            self._durations.clear()
+            self._preview_errors.clear()
+            self._preview_key = None
+            self._preview_message = ""
+            self._detail_id, self._detail_book, self._detail_cover = "", None, b""
 
     def _resume_run(
         self,
@@ -731,6 +661,7 @@ class DesktopController:
         network: NetworkSettings | None = None,
     ):
         root = Path(root).expanduser().absolute()
+        self.change_root(root)
         state = self.snapshot()
         replace_existing = bool(options and options.replace_backups)
         local = {row.entry.id: row for row in state.local_backups}
@@ -853,7 +784,6 @@ class DesktopController:
             return f"Finished: {len(entries)} checked book(s) backed up."
 
         self._start("backing up", operation, token.strip(), tuple(progress.values()))
-        self.root = root
 
     def verify_selected(self, selected_ids: list[str]):
         wanted = set(selected_ids)
@@ -875,7 +805,9 @@ class DesktopController:
                 try:
                     assert row.manifest is not None
                     with manifest_ownership(row.manifest):
-                        value = verify_completed_audiobook(row.manifest, self._tools(), cancel=self._cancel)
+                        value = verify_completed_audiobook(
+                            row.manifest, self._tools(), cancel=self._cancel, audiobook=row.audiobook
+                        )
                     passed += 1
                     progress[book_id] = BookProgress(book_id, 1, 1, "published", "Verified audiobook")
                     self._emit(f"Verified: {value.book.title}")
@@ -914,6 +846,7 @@ class DesktopController:
         self._maintain(root, [])
 
     def delete_selected(self, selected_ids: list[str], root: Path):
+        self.change_root(root)
         with self._lock:
             entries = [entry for entry in self._entries if entry.id in set(selected_ids)]
         if not entries or {entry.id for entry in entries} != set(selected_ids):
@@ -922,6 +855,7 @@ class DesktopController:
 
     def _maintain(self, root: Path, entries: list[LibraryEntry]):
         root = Path(root).expanduser().absolute()
+        self.change_root(root)
         with self._lock:
             if self._busy:
                 raise OwnershipError("Wait for the active operation before removing files.")
@@ -933,7 +867,7 @@ class DesktopController:
                 if preview:
                     preview.result()  # Finish the current preview task; do not interrupt its transfer.
                 with Store(root).lock() as store:
-                    count = delete_selected(store, entries) if entries else clear_cache(store)
+                    count = store.delete_selected(entries) if entries else store.clear_cache()
                     local = read_inventory(store)
                 with self._lock:
                     self._set_inventory(local)

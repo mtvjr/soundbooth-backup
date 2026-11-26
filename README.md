@@ -259,3 +259,11 @@ See [PLAN.md](PLAN.md) for architecture, [REVIEW.md](REVIEW.md) for review histo
 Unexpected programming failures show a short error and emit stack locations to the launching terminal. Diagnostics exclude exception payloads, local variables, and source text so they do not print session tokens or signed URLs. Expected operational errors retain their actionable messages.
 
 The footer shows recent download throughput beside the overall task count, in KiB/s or MiB/s. It averages recent transferred bytes and hides when transfers are idle.
+
+If recovery bookkeeping was lost, automatic retention remains disabled to protect unfinished work. After resolving any reported file transactions or damaged CURRENT pointers, explicitly discard unfinished recovery state with:
+
+```sh
+uv run --locked soundbooth-backup reset-recovery --root /path/to/downloads --discard-unfinished
+```
+
+This abandons unfinished runs and releases cleanup protection. It does not delete completed audiobooks.

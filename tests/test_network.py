@@ -43,6 +43,146 @@ class Interrupted(httpx.SyncByteStream):
 
 
 class NetworkTests(unittest.TestCase):
+    def test_cancel_during_task_retry_preserves_the_other_lease_owner(self):
+        import threading
+        from soundbooth_backup.transfers import TransferQueue
+
+        queue = TransferQueue()
+        cancel = threading.Event()
+        entered, release = threading.Event(), threading.Event()
+        owners = []
+
+        def worker():
+            with queue.slot(10, threading.Event()) as lease:
+                owners.append(lease)
+                entered.set()
+                release.wait(3)
+
+        thread = threading.Thread(target=worker)
+        clock = Clock()
+
+        def on_sleep():
+            if thread.ident is None:
+                thread.start()
+                self.assertTrue(entered.wait(3))
+                cancel.set()
+
+        clock.on_sleep = on_sleep
+        try:
+            with NetworkClient(
+                "secret",
+                NetworkSettings(interval=0, mib_per_second=0),
+                cancel=cancel,
+                coordinator=queue,
+                clock=clock,
+                transport=httpx.MockTransport(lambda request: httpx.Response(503)),
+            ) as client:
+                with self.assertRaises(Cancelled):
+                    with client.task(0):
+                        client.bytes("https://cdn.example/source")
+                self.assertIs(queue._owner, owners[0])
+        finally:
+            release.set()
+            if thread.ident:
+                thread.join(3)
+
+    def test_cancelled_waiter_does_not_release_another_threads_slot(self):
+        import threading
+        from soundbooth_backup.transfers import TransferQueue
+
+        queue = TransferQueue()
+        cancel = threading.Event()
+        entered, release = threading.Event(), threading.Event()
+        owners = []
+
+        def worker():
+            with queue.slot(10, threading.Event()) as lease:
+                owners.append(lease)
+                entered.set()
+                release.wait(3)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            cancel.set()
+            with self.assertRaises(Cancelled):
+                with queue.slot(0, cancel):
+                    self.fail("Cancelled waiter acquired a slot")
+            self.assertIs(queue._owner, owners[0])
+        finally:
+            release.set()
+            thread.join(3)
+
+    def test_long_retry_after_returns_promptly_and_shared_host_cooldown_is_respected(self):
+        import threading
+        from soundbooth_backup.transfers import TransferQueue
+
+        queue = TransferQueue()
+        clock = Clock()
+        requests = []
+
+        def handler(request):
+            requests.append(request.url.host)
+            return (
+                httpx.Response(429, headers={"Retry-After": "86400"})
+                if request.url.host == "cdn.example"
+                else httpx.Response(200, content=b"ok")
+            )
+
+        with (
+            NetworkClient(
+                "secret",
+                NetworkSettings(interval=0, mib_per_second=0),
+                transport=httpx.MockTransport(handler),
+                clock=clock,
+                coordinator=queue,
+            ) as first,
+            NetworkClient(
+                "secret",
+                NetworkSettings(interval=0, mib_per_second=0),
+                transport=httpx.MockTransport(handler),
+                clock=clock,
+                coordinator=queue,
+            ) as second,
+        ):
+            with self.assertRaisesRegex(PersistentNetworkFailure, "86400"):
+                first.bytes("https://cdn.example/cover", authenticated=False)
+            self.assertEqual(clock.now, 0)
+            with self.assertRaises(PersistentNetworkFailure):
+                second.bytes("https://cdn.example/another", authenticated=False)
+            self.assertEqual(second.bytes("https://soundbooth.app/book"), b"ok")
+            with queue.slot(0, threading.Event()):
+                self.assertIsNotNone(queue._owner)
+        self.assertEqual(requests, ["cdn.example", "soundbooth.app"])
+
+    def test_retry_sleep_does_not_hold_a_transfer_slot(self):
+        from soundbooth_backup.transfers import TransferQueue
+
+        queue = TransferQueue()
+        clock = Clock()
+        calls = []
+
+        def handler(request):
+            calls.append(True)
+            return httpx.Response(503) if len(calls) == 1 else httpx.Response(200, content=b"ok")
+
+        observed = []
+        clock.on_sleep = lambda: observed.append(queue._owner)
+        with NetworkClient(
+            "secret",
+            NetworkSettings(interval=0, mib_per_second=0),
+            transport=httpx.MockTransport(handler),
+            clock=clock,
+            coordinator=queue,
+        ) as client:
+            with client.task(0):
+                self.assertEqual(client.bytes("https://cdn.example/a"), b"ok")
+                self.assertIsNotNone(queue._owner)
+            self.assertIsNone(queue._owner)
+        self.assertTrue(observed)
+        self.assertTrue(all(owner is None for owner in observed))
+
     def client(self, handler, clock=None, **settings):
         return NetworkClient(
             "private-token",
@@ -388,8 +528,8 @@ class NetworkTests(unittest.TestCase):
                         client.download(
                             "https://cdn.example/old", Path(directory) / "chapter.mp3", refresh_url=refresh
                         )
-            self.assertEqual(len(requests), 3 if code == 403 else 1)
-            self.assertEqual(len(refreshes), 2 if code == 403 else 0)
+            self.assertEqual(len(requests), 2 if code == 403 else 1)
+            self.assertEqual(len(refreshes), 1 if code == 403 else 0)
 
     def test_no_remaining_retry_does_not_refresh(self):
         with tempfile.TemporaryDirectory() as directory:

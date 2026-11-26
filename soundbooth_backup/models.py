@@ -31,6 +31,11 @@ def fingerprint(value: Any) -> str:
     ).hexdigest()
 
 
+def normalize_text(value: str) -> str:
+    """Canonical provider text used by both frozen snapshots and media tags."""
+    return value.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+
+
 class DomainValue(BaseModel):
     model_config = ConfigDict(**STRICT, frozen=True, revalidate_instances="always")
 
@@ -40,6 +45,11 @@ class Chapter(DomainValue):
     title: Title
     duration_seconds: Duration
     revision: str | None = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def canonical_text(cls, value):
+        return normalize_text(value) if isinstance(value, str) else value
 
     @property
     def source_key(self) -> str:
@@ -57,6 +67,18 @@ class Book(DomainValue):
     cover_required: bool = False
     season: str = ""
     ordinal: str = ""
+
+    @field_validator("title", "author", "series", "description", "season", "ordinal", mode="before")
+    @classmethod
+    def canonical_text(cls, value):
+        return normalize_text(value) if isinstance(value, str) else value
+
+    @field_validator("contributors", mode="before")
+    @classmethod
+    def canonical_contributors(cls, value):
+        if isinstance(value, (list, tuple)):
+            return tuple(normalize_text(item) if isinstance(item, str) else item for item in value)
+        return value
 
     @field_validator("chapters")
     @classmethod
@@ -86,6 +108,11 @@ class LibraryEntry(DomainValue):
     series: str = ""
     season: str = ""
     ordinal: str = ""
+
+    @field_validator("title", "author", "series", "season", "ordinal", mode="before")
+    @classmethod
+    def canonical_text(cls, value):
+        return normalize_text(value) if isinstance(value, str) else value
 
 
 class AudioEvidence(DomainValue):

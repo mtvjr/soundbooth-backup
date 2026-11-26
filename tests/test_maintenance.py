@@ -7,13 +7,113 @@ import unittest
 from soundbooth_backup.models import AudioSettings
 from soundbooth_backup.filesystem import write_json
 from soundbooth_backup.inventory import read_inventory
-from soundbooth_backup.maintenance import clear_cache, delete_selected
 from soundbooth_backup.models import AudioEvidence, Book, Chapter, LibraryEntry
 from soundbooth_backup.previews import Preview, PreviewCache
 from soundbooth_backup.storage import Store
 
 
 class MaintenanceTests(unittest.TestCase):
+    def test_pending_deletion_does_not_remove_a_newer_recovered_publication(self):
+        from unittest.mock import patch
+        from tests.test_storage import Crash
+        from soundbooth_backup.manifests import read_manifest
+
+        with Store(self.root).lock() as store:
+            old, visible, _ = self.publish(store, self.entries[0])
+            with patch("soundbooth_backup.storage.remove_file", side_effect=PermissionError("busy")):
+                with self.assertRaises(PermissionError):
+                    store.delete_selected(self.entries[:1])
+            manifest = read_manifest(old)
+            run = store.create_run([manifest.book], {"entries": [self.entries[0].model_dump(mode="json")]})
+            output = store.stage(run, manifest.book.id) / "replacement.m4b"
+            output.write_bytes(b"new replacement audiobook")
+
+            def interrupt(stage):
+                if stage == "publication_prepared":
+                    raise Crash()
+
+            store.fault_hook = interrupt
+            with self.assertRaises(Crash):
+                store.publish(manifest.book, list(manifest.sources), None, output, AudioSettings(), run, "v1")
+        with Store(self.root).lock() as store:
+            current = store.current(self.entries[0].id)
+            self.assertIsNotNone(current)
+            self.assertNotEqual(current, old)
+            self.assertEqual(store.visible_audiobook(current).read_bytes(), b"new replacement audiobook")
+            self.assertTrue(any("superseded" in message for message in store.warnings))
+            self.assertFalse((store.root / "deletions/a.json").exists())
+
+    def test_pending_deletion_preserves_visible_files_changed_after_authorization(self):
+        from unittest.mock import patch
+
+        with Store(self.root).lock() as store:
+            _, visible, _ = self.publish(store, self.entries[0])
+            with patch("soundbooth_backup.storage.remove_file", side_effect=PermissionError("busy")):
+                with self.assertRaises(PermissionError):
+                    store.delete_selected(self.entries[:1])
+            visible.write_bytes(b"user replacement file")
+        with Store(self.root).lock() as store:
+            self.assertIsNone(store.current_manifest_path(self.entries[0].id))
+            self.assertEqual(visible.read_bytes(), b"user replacement file")
+
+    def test_deletion_recovers_at_each_durable_boundary(self):
+        from tests.test_storage import Crash
+
+        for boundary in ("deletion_prepared", "deletion_files_removed", "deletion_database_updated"):
+            with self.subTest(boundary=boundary):
+                root = self.root / boundary
+                with Store(root).lock() as store:
+                    manifest, visible, _ = self.publish(store, self.entries[0])
+
+                    def interrupt(stage, expected=boundary):
+                        if stage == expected:
+                            raise Crash()
+
+                    store.fault_hook = interrupt
+                    with self.assertRaises(Crash):
+                        store.delete_selected(self.entries[:1])
+                with Store(root).lock() as store:
+                    self.assertIsNone(store.current_manifest_path(self.entries[0].id))
+                    self.assertFalse(manifest.exists())
+                    self.assertFalse(visible.exists())
+                    self.assertFalse(list((store.root / "deletions").glob("*.json")))
+                    self.assertEqual(read_inventory(store), ())
+
+    def test_empty_damaged_download_can_be_deleted(self):
+        with Store(self.root).lock() as store:
+            _, visible, _ = self.publish(store, self.entries[0])
+            visible.write_bytes(b"")
+            store.delete_selected(self.entries[:1])
+            self.assertFalse(visible.exists())
+            self.assertIsNone(store.current_manifest_path(self.entries[0].id))
+
+    def test_delete_failure_is_replayed_and_prior_books_are_already_committed(self):
+        from unittest.mock import patch
+        from soundbooth_backup.filesystem import remove_file
+
+        with Store(self.root).lock() as store:
+            _, first, _ = self.publish(store, self.entries[0])
+            _, second, _ = self.publish(store, self.entries[1])
+
+            def busy(path):
+                if path == second:
+                    raise PermissionError("Synthetic player owns file")
+                return remove_file(path)
+
+            with patch("soundbooth_backup.storage.remove_file", side_effect=busy):
+                with self.assertRaises(PermissionError):
+                    store.delete_selected(self.entries)
+            self.assertFalse(first.exists())
+            self.assertEqual(
+                store.db.execute("SELECT count(*) FROM generations WHERE book='a'").fetchone()[0], 0
+            )
+            self.assertTrue(second.exists())
+            self.assertTrue((store.root / "deletions/b.json").exists())
+        with Store(self.root).lock() as store:
+            self.assertFalse(second.exists())
+            self.assertFalse((store.root / "deletions/b.json").exists())
+            self.assertEqual(read_inventory(store), ())
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -50,7 +150,7 @@ class MaintenanceTests(unittest.TestCase):
             scratch = store.stage(run, "unfinished")
             (scratch / "chapter.partial").write_bytes(b"partial")
             (scratch / "encoding.tmp").write_bytes(b"unfinished build")
-            self.assertEqual(clear_cache(store), 3)
+            self.assertEqual(store.clear_cache(), 3)
             self.assertTrue(audiobook.exists())
             self.assertFalse(source.exists())
             self.assertEqual(catalog.read_bytes(), before)
@@ -67,10 +167,10 @@ class MaintenanceTests(unittest.TestCase):
             store.adopt(
                 scratch, "b", book.chapters[0], "source", AudioEvidence(frames=48000, normalization="v1"), run
             )
-            clear_cache(store)
+            store.clear_cache()
             self.assertTrue(source.exists())
             store.abandon(run)
-            clear_cache(store)
+            store.clear_cache()
             self.assertFalse(source.exists())
 
     def test_delete_checked_books_preserves_library_and_shared_assets_for_other_books(self):
@@ -80,7 +180,7 @@ class MaintenanceTests(unittest.TestCase):
             catalog = store.root / "library.json"
             write_json(catalog, {"entries": [entry.model_dump(mode="json") for entry in self.entries]})
             before = catalog.read_bytes()
-            self.assertEqual(delete_selected(store, self.entries[:1]), 1)
+            self.assertEqual(store.delete_selected(self.entries[:1]), 1)
             self.assertFalse(first.exists())
             self.assertFalse(audio_a.exists())
             self.assertTrue(audio_b.exists())
@@ -88,7 +188,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual([row.entry.id for row in read_inventory(store)], ["b"])
             store.verify(second)
             self.assertEqual(PreviewCache(self.root).read(self.entries[0]).cover, b"important cover")
-            delete_selected(store, self.entries[1:])
+            store.delete_selected(self.entries[1:])
             self.assertFalse(source.exists())
             self.assertFalse(audio_b.exists())
             self.assertEqual(catalog.read_bytes(), before)

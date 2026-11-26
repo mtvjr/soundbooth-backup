@@ -102,6 +102,75 @@ class FakeController:
 
 @unittest.skipUnless(QT_AVAILABLE, "Install the optional gui extra to run Qt tests")
 class GuiTests(unittest.TestCase):
+    def test_draft_folder_disables_file_actions_until_committed(self):
+        pane = self.window.library
+        pane.token.setText(token_fixture())
+        pane._check_visible(True)
+        self.assertTrue(pane.backup_action.isEnabled())
+        pane.root_edit.setText("/tmp/synthetic-new-folder")
+        pane.root_edit.textEdited.emit(pane.root_edit.text())
+        self.assertFalse(pane.backup_action.isEnabled())
+        self.assertFalse(pane.verify_button.isEnabled())
+        self.assertFalse(pane.delete_button.isEnabled())
+        from PySide6.QtTest import QTest
+
+        original = self.controller.root
+        QTest.qWait(650)
+        self.assertEqual(self.controller.root, original)
+        pane.root_edit.editingFinished.emit()
+        self.assertEqual(self.controller.root, Path("/tmp/synthetic-new-folder"))
+
+    def test_bulk_and_native_group_selection_update_actions_once(self):
+        from unittest.mock import patch
+
+        pane = self.window.library
+        with patch.object(pane, "_update_file_actions") as actions:
+            pane._check_visible(True)
+            self.app.processEvents()
+            self.assertEqual(actions.call_count, 1)
+        pane._clear_selection()
+        with patch.object(pane, "_update_file_actions") as actions:
+            pane.table.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
+            self.app.processEvents()
+            self.assertEqual(actions.call_count, 1)
+
+    def test_metadata_status_update_preserves_field_widgets_and_focus(self):
+        from soundbooth_backup.gui_details import MetadataPanel
+
+        panel = MetadataPanel()
+        self.addCleanup(panel.close)
+        args = (
+            "Synthetic title",
+            [("Author", "Synthetic author")],
+            "Description",
+            [],
+            [("Book ID", "synthetic")],
+            b"",
+        )
+        panel.show_metadata(*args, notice="Loading")
+        field = panel.fields["Book ID"]
+        panel.show()
+        field.setFocus()
+        self.app.processEvents()
+        panel.show_metadata(*args, notice="Refresh Library to retry")
+        self.assertIs(panel.fields["Book ID"], field)
+        self.assertTrue(field.hasFocus())
+        self.assertEqual(panel.fields["Status"].text(), "Refresh Library to retry")
+
+    def test_close_accepts_when_work_finishes_inside_confirmation(self):
+        from PySide6.QtCore import QTimer
+
+        self.controller.state = replace(self.controller.state, busy=True)
+
+        def finish_and_confirm():
+            dialog = self.app.activeModalWidget()
+            self.controller.state = replace(self.controller.state, busy=False)
+            button = next(button for button in dialog.buttons() if button.text() == "Cancel work and close")
+            button.click()
+
+        QTimer.singleShot(0, finish_and_confirm)
+        self.assertTrue(self.window.close())
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -407,6 +476,7 @@ class GuiTests(unittest.TestCase):
     def test_library_selection_survives_filter_and_hidden_items_are_backed_up(self):
         self.window.library.token.setText(token_fixture())
         self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window.library.search.setText("Beta")
         self.assertTrue(self.window.library._book_items["a"].isHidden())
         self.assertFalse(self.window.library._book_items["b"].isHidden())
@@ -433,11 +503,14 @@ class GuiTests(unittest.TestCase):
         group = self.window.library.table.topLevelItem(0)
         self.assertTrue(group.flags() & Qt.ItemFlag.ItemIsAutoTristate)
         group.setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.assertEqual(self.window.library.selection_count.text(), "2 selected")
         self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Unchecked)
+        self.app.processEvents()
         self.assertEqual(group.checkState(0), Qt.CheckState.PartiallyChecked)
         self.assertEqual(self.window.library.selection_count.text(), "1 selected")
         group.setCheckState(0, Qt.CheckState.Unchecked)
+        self.app.processEvents()
         self.assertEqual(self.window.library.selection_count.text(), "0 selected")
 
     def test_season_toggle_includes_filtered_children_and_never_mixes_series(self):
@@ -455,6 +528,7 @@ class GuiTests(unittest.TestCase):
         self.window.library.search.setText("Alpha")
         group = self.window.library._book_items["a"].parent()
         group.setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.assertEqual(self.window.library._selected_ids, {"a", "b"})
         self.assertTrue(self.window.library._book_items["b"].isHidden())
         self.window.library.search.clear()
@@ -481,13 +555,16 @@ class GuiTests(unittest.TestCase):
         checkbox = tree.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, tree)
         self.assertTrue(checkbox.isValid())
         QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=checkbox.center())
+        self.app.processEvents()
         self.assertEqual(self.window.library.selection_count.text(), "1 selected")
         self.assertEqual(leaf.parent().checkState(0), Qt.CheckState.PartiallyChecked)
         tree.setFocus()
         QTest.keyClick(tree, Qt.Key.Key_Space)
+        self.app.processEvents()
         self.assertEqual(self.window.library.selection_count.text(), "0 selected")
         tree.setCurrentItem(leaf.parent())
         QTest.keyClick(tree, Qt.Key.Key_Space)
+        self.app.processEvents()
         self.assertEqual(self.window.library.selection_count.text(), "2 selected")
         self.assertEqual(leaf.parent().checkState(0), Qt.CheckState.Checked)
 
@@ -498,6 +575,7 @@ class GuiTests(unittest.TestCase):
         from PySide6.QtTest import QTest
 
         self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window.show()
         self.assertTrue(QTest.qWaitForWindowExposed(self.window))
         self.app.processEvents()
@@ -544,6 +622,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(hasattr(self.window, "completed"))
         self.assertFalse(self.window.library.verify_button.isEnabled())
         self.window.library._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
         self.assertTrue(self.window.library.verify_button.isEnabled())
         self.window.library._verify_checked()
@@ -571,6 +650,7 @@ class GuiTests(unittest.TestCase):
         self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
         self.assertFalse(hasattr(self.window.library, "continue_button"))
         self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window.library.table.setCurrentItem(self.window.library._book_items["b"])
         self.assertTrue(self.window.library.backup_action.isEnabled())
         self.window.library._backup()
@@ -700,6 +780,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.window.library.table.headerItem().text(4), "Backup Progress")
         self.window.library.search.setText("Beta")
         self.window.library._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window.library.table.setCurrentItem(self.window.library._book_items["b"])
         self.window._poll()
         self.assertTrue(self.window.library.table.isEnabled())
@@ -943,6 +1024,7 @@ class GuiTests(unittest.TestCase):
             ),
         )
         self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window._poll()
         self.assertTrue(self.window.library.delete_button.isEnabled())
         with patch("soundbooth_backup.gui_library.LibraryPane._confirm_destructive", return_value=False):
@@ -981,6 +1063,7 @@ class GuiTests(unittest.TestCase):
                 pane._clear_selection()
                 for book_id in checked:
                     pane._book_items[book_id].setCheckState(0, Qt.CheckState.Checked)
+                    self.app.processEvents()
                 self.assertEqual(pane.backup_action.isEnabled(), backup_enabled)
                 self.assertEqual(pane.delete_button.isEnabled(), delete_enabled)
                 self.window._poll()
@@ -989,7 +1072,7 @@ class GuiTests(unittest.TestCase):
         pane.search.setText("Alpha")
         pane._backup()
         self.assertEqual(self.controller.calls[-1][0], "backup")
-        self.assertEqual(self.controller.calls[-1][1][1], ["b"])
+        self.assertEqual(self.controller.calls[-1][1][1], ["a", "b"])
         with patch(
             "soundbooth_backup.gui_library.LibraryPane._confirm_destructive", return_value=True
         ) as dialog:
@@ -1316,6 +1399,7 @@ class GuiTests(unittest.TestCase):
             ),
         )
         pane._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window._poll()
         self.assertFalse(pane.backup_action.isEnabled())
         self.assertTrue(pane.backup_button.isEnabled())
@@ -1362,6 +1446,7 @@ class GuiTests(unittest.TestCase):
             ),
         )
         pane._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window._poll()
         self.assertFalse(pane.verify_button.isEnabled())
         self.assertTrue(pane.backup_action.isEnabled())
@@ -1378,6 +1463,7 @@ class GuiTests(unittest.TestCase):
         pane = self.window.library
         pane.token.setText(token_fixture())
         pane._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
+        self.app.processEvents()
         self.window.show()
         self.app.processEvents()
         self.assertIsInstance(pane.backup_button, QToolButton)

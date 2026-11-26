@@ -6,7 +6,7 @@ injection uses httpx.BaseTransport (including httpx.MockTransport).
 
 from __future__ import annotations
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import io
@@ -24,7 +24,7 @@ import httpx
 from pydantic import Field, FiniteFloat
 
 from .models import DomainValue, PositiveInt
-from .transfers import TransferQueue
+from .transfers import TransferLease, TransferQueue
 
 from .filesystem import replace_file
 from .errors import (
@@ -94,6 +94,9 @@ class NetworkClient:
             raise ValueError("Invalid session token")
         self.settings = settings or NetworkSettings()
         self.coordinator = coordinator
+        self.priority: int | Callable[[], int] = 10
+        self._lease: TransferLease | None = None
+        self._retry_at: dict[str, float] = {}
         self.cancel = cancel or threading.Event()
         self._token = token
         self._clock = clock or time
@@ -178,8 +181,13 @@ class NetworkClient:
         current = validate_url(url)
         allow_auth = authenticated
         for redirects in range(11):
-            self._pace_request()
             target = urlsplit(current)
+            host = target.hostname or ""
+            retry_at = self.coordinator.retry_at(host) if self.coordinator else self._retry_at.get(host, 0)
+            delay = retry_at - self._clock.monotonic()
+            if delay > 0:
+                raise _RetryTransfer(delay)
+            self._pace_request()
             cookie_sent = allow_auth and target.hostname == "soundbooth.app" and bool(self._token)
             # Explicit request construction prevents server-set cookies from becoming
             # credentials on later requests. No cookies except this in-memory token.
@@ -213,7 +221,13 @@ class NetworkClient:
                     current = next_url
                     continue
                 if code in (408, 425, 429) or 500 <= code <= 599:
-                    raise _RetryTransfer(self._retry_after(response.headers.get("Retry-After")))
+                    delay = self._retry_after(response.headers.get("Retry-After"))
+                    deadline = self._clock.monotonic() + delay
+                    if self.coordinator:
+                        self.coordinator.defer_host(host, deadline)
+                    else:
+                        self._retry_at[host] = deadline
+                    raise _RetryTransfer(delay)
                 if code in (401, 403):
                     # Stream locations can expire independently of the session. The
                     # service refreshes them against the frozen book before retrying.
@@ -254,22 +268,30 @@ class NetworkClient:
                 return
         raise UnavailableContent("Too many transfer redirects")
 
-    def _complete(
-        self,
-        url: str,
-        sink: BinaryIO,
-        authenticated: bool,
-        max_bytes: int,
-        expected_types: tuple[str, ...] | None,
-        on_headers: Callable[[int | None], None] | None = None,
-        refresh_url: Callable[[], str] | None = None,
-    ):
-        with self.coordinator.slot(10, self.cancel) if self.coordinator else nullcontext():
-            return self._complete_owned(
-                url, sink, authenticated, max_bytes, expected_types, on_headers, refresh_url
-            )
+    @contextmanager
+    def task(self, priority: int | Callable[[], int] | None = None):
+        """Group related requests under one lease; retries still yield the lane."""
+        if self._lease is not None:
+            raise RuntimeError("Network tasks cannot be nested")
+        if self.coordinator is None:
+            yield
+            return
+        with self.coordinator.slot(self.priority if priority is None else priority, self.cancel) as lease:
+            self._lease = lease
+            try:
+                yield
+            finally:
+                self._lease = None
 
-    def _complete_owned(
+    @contextmanager
+    def _attempt(self):
+        if self._lease is not None or self.coordinator is None:
+            yield
+        else:
+            with self.coordinator.slot(self.priority, self.cancel):
+                yield
+
+    def _complete(
         self,
         url: str,
         sink: BinaryIO,
@@ -281,26 +303,37 @@ class NetworkClient:
     ):
         if not isinstance(max_bytes, int) or max_bytes <= 0:
             raise ValueError("Transfer byte limit must be positive")
+        refreshed = False
         for attempt in range(self.settings.retries + 1):
             sink.seek(0)
             sink.truncate()
             try:
-                self._transfer(url, sink, authenticated, max_bytes, expected_types, on_headers)
+                with self._attempt():
+                    self._transfer(url, sink, authenticated, max_bytes, expected_types, on_headers)
                 return
             except ExpiredLocation:
                 # Location renewal is part of this complete transfer operation:
                 # it never resets the body/status retry budget. Provider.refresh
                 # owns compatibility checks before returning another location.
-                if refresh_url is None or attempt == self.settings.retries:
+                if refreshed or refresh_url is None or attempt == self.settings.retries:
                     raise
+                refreshed = True
                 url = validate_url(refresh_url())
             except (_RetryTransfer, httpx.TransportError) as exc:
                 delay = exc.delay if isinstance(exc, _RetryTransfer) else 0
+                if delay > 60:
+                    raise PersistentNetworkFailure(
+                        f"Server requested a retry in {math.ceil(delay)} seconds; try again later"
+                    ) from None
                 if attempt == self.settings.retries:
                     raise PersistentNetworkFailure(
                         "Transfer failed after the complete-operation retry budget"
                     ) from None
-                self._sleep(max(delay, min(2**attempt, 30)))
+                wait_seconds = max(delay, min(2**attempt, 30))
+                if self._lease is not None:
+                    self._lease.wait(self._sleep, wait_seconds)
+                else:
+                    self._sleep(wait_seconds)
             except (httpx.HTTPError, ValueError):
                 raise UnavailableContent("The transfer could not be completed") from None
 

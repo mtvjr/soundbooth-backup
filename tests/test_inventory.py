@@ -116,14 +116,16 @@ class InventoryTests(unittest.TestCase):
         with patch("soundbooth_backup.desktop.NetworkClient", side_effect=AssertionError("No online access")):
             controller.refresh_local(self.root)
             self.wait(controller)
-            controller.load_details("", self.book.id)
-            state = self.wait(controller)
+            controller.prioritize_details(self.book.id)
+            controller.prefetch_library()
+            controller._preview_future.result(timeout=3)
+            state = controller.snapshot()
         self.assertIsNone(state.error)
         self.assertEqual(state.detail_book, self.book)
         with patch(
             "soundbooth_backup.desktop.read_manifest", side_effect=AssertionError("Use cached metadata")
         ):
-            controller.load_details("", self.book.id)
+            controller.prioritize_details(self.book.id)
             self.assertFalse(controller.snapshot().busy)
         controller.change_root(Path(self.temp.name) / "Another folder")
         self.assertEqual(controller.snapshot().local_backups, ())

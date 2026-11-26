@@ -12,6 +12,17 @@ from soundbooth_backup.preferences import PreferencesSession, PreferencesStore, 
 
 @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "Qt GUI extra required")
 class PreferencesTests(unittest.TestCase):
+    def test_failed_credential_read_never_deletes_untouched_token(self):
+        self.credentials.load.side_effect = RuntimeError("locked")
+        self.store.load()
+        self.store.save("/books", [], "")
+        self.store.save("/books", [100], None)
+        self.credentials.save.assert_not_called()
+        self.store.save("/books", [], "replacement")
+        self.credentials.save.assert_called_once_with("replacement")
+        self.store.save("/books", [], "", clear_token=True)
+        self.assertEqual(self.credentials.save.call_args.args, ("",))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -43,7 +54,7 @@ class PreferencesTests(unittest.TestCase):
         self.credentials.save.assert_not_called()
         self.store.save("/books", [], "new-secret")
         self.credentials.save.assert_called_once_with("new-secret")
-        self.store.save("/books", [], "")
+        self.store.save("/books", [], "", clear_token=True)
         self.assertEqual(self.credentials.save.call_args.args, ("",))
 
     def test_unavailable_keychain_never_falls_back_to_plaintext(self):

@@ -10,6 +10,8 @@ from PySide6.QtCore import (
     Qt,
     QSize,
     QLocale,
+    QSignalBlocker,
+    QTimer,
     QUrl,
 )
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QPainter, QPalette
@@ -114,6 +116,9 @@ class LibraryPane(QWidget):
         self._group_progress_widgets = {}
         self._group_members = {}
         self._selected_ids: set[str] = set()
+        self._selection_timer = QTimer(self)
+        self._selection_timer.setSingleShot(True)
+        self._selection_timer.timeout.connect(self._update_selection_count)
         self._last_entries = None
         self._detail_rendered = None
         self._build()
@@ -133,6 +138,7 @@ class LibraryPane(QWidget):
             "Insert the value of __Secure-authjs.session-token from your browser’s cookies for soundbooth.app."
         )
         self.root_edit = QLineEdit(str(self.controller.root))
+        self.root_edit.setToolTip("Choose a download folder. Press Enter to apply an edited path.")
         self.root_edit.setAccessibleName("Backup folder")
         self.root_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.pick_root = QPushButton("Choose…")
@@ -371,22 +377,26 @@ class LibraryPane(QWidget):
 
     def _update_file_actions(self):
         state = self.controller.snapshot()
+        try:
+            root_matches = self.download_root() == self.controller.root
+        except ValueError:
+            root_matches = False
+        idle = not state.busy and root_matches
         rows = self._checked_backups()
         self.open_book_button.setEnabled(
-            any(row.entry.id == self._highlighted_id() and row.audiobook for row in state.local_backups)
+            root_matches
+            and any(row.entry.id == self._highlighted_id() and row.audiobook for row in state.local_backups)
         )
-        self.verify_button.setEnabled(not state.busy and any(row.manifest and row.audiobook for row in rows))
+        self.verify_button.setEnabled(idle and any(row.manifest and row.audiobook for row in rows))
         ids = self._backup_ids()
         offline = {row.entry.id for row in rows if row.run_id and row.offline}
-        self.backup_action.setEnabled(
-            not state.busy and bool(ids) and (self._token_valid or set(ids) <= offline)
-        )
-        replace_enabled = not state.busy and self._token_valid and bool(self._selected_ids)
+        self.backup_action.setEnabled(idle and bool(ids) and (self._token_valid or set(ids) <= offline))
+        replace_enabled = idle and self._token_valid and bool(self._selected_ids)
         self.replace_action.setEnabled(replace_enabled)
         # Keep the native menu usable when only replacement is available.
         # QToolButton dispatches the main click through the disabled QAction.
         self.backup_button.setEnabled(self.backup_action.isEnabled() or replace_enabled)
-        self.delete_button.setEnabled(not state.busy and bool(self._checked_ids(downloaded=True)))
+        self.delete_button.setEnabled(idle and bool(self._checked_ids(downloaded=True)))
 
     def _pick_root(self):
         path = QFileDialog.getExistingDirectory(self, "Choose backup folder", self.root_edit.text())
@@ -462,7 +472,7 @@ class LibraryPane(QWidget):
     def _backup(self, *, replace_existing=False):
         self._start_action()
         try:
-            ids = self._checked_ids() if replace_existing else self._backup_ids()
+            ids = self._checked_ids()
             if not ids:
                 raise ValueError("Select at least one book that is not already backed up.")
             options = Options(
@@ -719,7 +729,17 @@ class LibraryPane(QWidget):
             if book
             else dict(state.durations).get(book_id, local.duration_seconds if local else None)
         )
-        key = (entry, book, cover, error, duration, size, state.busy, state.preview_scanning)
+        key = (
+            entry,
+            book,
+            cover,
+            error,
+            duration,
+            size,
+            state.busy,
+            state.preview_scanning,
+            state.authentication_failure,
+        )
         if key == self._detail_rendered:
             return
         self._detail_rendered = key
@@ -761,9 +781,9 @@ class LibraryPane(QWidget):
                 if state.preview_scanning
                 else "Details will load after the current task."
                 if state.busy
-                else "Loading complete metadata…"
+                else "Refresh Library to load complete details."
                 if self._token_valid
-                else "Enter a valid session cookie to load details."
+                else "Enter a valid session cookie and refresh the library to load details."
             )
         self.details_panel.show_metadata(
             book.title if book else entry.title,
@@ -781,15 +801,21 @@ class LibraryPane(QWidget):
             self.controller.prioritize_details(book_id)
 
     def _check_visible(self, checked):
-        for item in self._book_items.values():
-            if not item.isHidden():
-                item.setCheckState(0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        with QSignalBlocker(self.table):
+            for book_id, item in self._book_items.items():
+                if not item.isHidden():
+                    item.setCheckState(0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+                    if checked:
+                        self._selected_ids.add(book_id)
+                    else:
+                        self._selected_ids.discard(book_id)
         self._update_selection_count()
 
     def _clear_selection(self):
         self._selected_ids.clear()
-        for item in self._book_items.values():
-            item.setCheckState(0, Qt.CheckState.Unchecked)
+        with QSignalBlocker(self.table):
+            for item in self._book_items.values():
+                item.setCheckState(0, Qt.CheckState.Unchecked)
         self._update_selection_count()
 
     def _selection_changed(self, item, column):
@@ -802,9 +828,10 @@ class LibraryPane(QWidget):
             self._selected_ids.add(entry_id)
         else:
             self._selected_ids.discard(entry_id)
-        self._update_selection_count()
+        self._selection_timer.start(0)
 
     def _update_selection_count(self):
+        self._selection_timer.stop()
         hidden = sum(
             self._book_items[book_id].isHidden()
             for book_id in self._selected_ids

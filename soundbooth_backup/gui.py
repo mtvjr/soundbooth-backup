@@ -153,7 +153,7 @@ class MainWindow(QMainWindow):
 
     def _poll(self):
         self._poll_settings()
-        if self._local_root is None:
+        if self._local_root != self.controller.root:
             self._load_local_library()
         state = self.controller.snapshot()
         rate = state.download_rate
@@ -221,10 +221,18 @@ class MainWindow(QMainWindow):
             cancel_close = dialog.addButton("Cancel work and close", QMessageBox.ButtonRole.DestructiveRole)
             dialog.addButton("Keep working", QMessageBox.ButtonRole.RejectRole)
             dialog.exec()
-            if dialog.clickedButton() == cancel_close:
-                self.request_close(cancel=True)
-            event.ignore()
-            return
+            cancel_requested = dialog.clickedButton() == cancel_close
+            dialog.deleteLater()
+            if not cancel_requested:
+                event.ignore()
+                return
+            if self.controller.snapshot().busy:
+                self._pending_close = True
+                self.controller.cancel()
+                event.ignore()
+                return
+            # Work may have finished inside the dialog's nested event loop.
+            # Complete this close event rather than issuing a nested close().
         self.timer.stop()
         self.local_timer.stop()
         self.library.settings_dialog.close()
@@ -257,7 +265,7 @@ class MainWindow(QMainWindow):
             self._poll_settings()
         text = self.library.token.text().strip()
         try:
-            token = validate_session_token(text) if text else ""
+            token = (validate_session_token(text) if text else "") if self._token_touched else None
         except ValueError:
             token = None  # An incomplete edit must not replace a previously saved session.
         self.preferences.schedule(
@@ -272,6 +280,7 @@ class MainWindow(QMainWindow):
 
     def _mark_root_edited(self, *_):
         self._root_touched = True
+        self.library._update_file_actions()
 
     def _root_chosen(self):
         self._mark_root_edited()

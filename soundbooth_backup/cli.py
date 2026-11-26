@@ -211,11 +211,14 @@ def parser() -> argparse.ArgumentParser:
         ("status", "List runs and resumable failures"),
         ("abandon", "Release a resumable run’s pins"),
         ("cleanup", "Preview or explicitly apply retention cleanup"),
+        ("reset-recovery", "Release cleanup protection by discarding unfinished work"),
     ]:
         command = commands.add_parser(name, help=help_text)
         root(command)
         if name == "abandon":
             command.add_argument("--run", required=True)
+        if name == "reset-recovery":
+            command.add_argument("--discard-unfinished", action="store_true", required=True)
         if name == "cleanup":
             mode = command.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true", help="Default: preview only")
@@ -365,7 +368,7 @@ def _run(args, cancel: threading.Event) -> int:
             )
         return 0
     store = Store(args.root)
-    with store.lock(exclusive=args.command in ("abandon", "cleanup")):
+    with store.lock(exclusive=args.command in ("abandon", "cleanup", "reset-recovery")):
         if args.command == "status":
             for run in store.list_runs():
                 stats = store.run_statistics(run["id"])
@@ -377,6 +380,9 @@ def _run(args, cancel: threading.Event) -> int:
         elif args.command == "abandon":
             store.abandon(args.run)
             print("Run abandoned; published generations unchanged.")
+        elif args.command == "reset-recovery":
+            store.reset_recovery()
+            print("Unfinished recovery discarded; cleanup protection released.")
         elif args.command == "cleanup":
             print(json.dumps(store.cleanup(apply=args.apply), indent=2))
         elif args.command == "export":

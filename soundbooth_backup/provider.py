@@ -84,22 +84,49 @@ def parse_library(html: str) -> list[LibraryEntry]:
     parser = _FlightParser()
     parser.feed(html)
     parser.close()
-    flight = "".join(parser.chunks)
+    flight = "".join(parser.chunks).encode("utf-8")
     records: dict[str, object] = {}
     decoder = json.JSONDecoder()
-    for match in re.finditer(r"(?:^|\n)([0-9a-f]+):", flight):
-        start = match.end()
-        # Flight also has module, hint, error and text record types, which are
-        # not JSON model records. Do not execute or reinterpret those records.
-        if start >= len(flight) or flight[start] not in '[{"0123456789-tfn':
+    offset = 0
+    while offset < len(flight):
+        match = re.match(rb"([0-9a-f]+):", flight[offset:])
+        if match is None:
+            raise ProviderSchemaChanged("Invalid library record boundary")
+        start = offset + match.end()
+        if flight[start : start + 1] == b"T":
+            header = re.match(rb"T([0-9a-f]+),", flight[start:])
+            if header is None:
+                raise ProviderSchemaChanged("Invalid library text record")
+            text_start = start + header.end()
+            offset = text_start + int(header[1], 16)
+            if offset > len(flight):
+                raise ProviderSchemaChanged("Incomplete library text record")
+            try:
+                text = flight[text_start:offset].decode("utf-8")
+            except UnicodeError:
+                raise ProviderSchemaChanged("Invalid library text record encoding") from None
+            record_id = match[1].decode("ascii")
+            if record_id in records and records[record_id] != text:
+                raise ProviderSchemaChanged("Conflicting library model record")
+            records[record_id] = text
+            continue
+        end = flight.find(b"\n", start)
+        end = len(flight) if end < 0 else end
+        try:
+            payload = flight[start:end].decode("utf-8").rstrip("\r")
+        except UnicodeError:
+            raise ProviderSchemaChanged("Invalid library record encoding") from None
+        offset = end + 1
+        # Module, hint and error rows are not JSON model records.
+        if not payload or payload[0] not in '[{"0123456789-tfn':
             continue
         try:
-            value, end = decoder.raw_decode(flight, start)
+            value, consumed = decoder.raw_decode(payload)
         except ValueError:
             raise ProviderSchemaChanged("Malformed library model record") from None
-        if end < len(flight) and flight[end] not in "\r\n":
+        if consumed != len(payload):
             raise ProviderSchemaChanged("Invalid library model record boundary")
-        record_id = match[1]
+        record_id = match[1].decode("ascii")
         if record_id in records and records[record_id] != value:
             raise ProviderSchemaChanged("Conflicting library model record")
         records[record_id] = value

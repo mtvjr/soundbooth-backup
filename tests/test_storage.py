@@ -21,6 +21,116 @@ class Crash(BaseException):
 
 
 class StorageTests(unittest.TestCase):
+    def test_damaged_old_generation_does_not_block_inventory_or_delete(self):
+        from soundbooth_backup.inventory import read_inventory
+        from soundbooth_backup.models import LibraryEntry
+
+        old, asset = self.ready()
+        with Store(self.root).lock() as store:
+            run = store.create_run([self.book], {})
+            current = self.publish(store, run, asset, b"new audiobook")
+            store.set_run_status(run, "Published")
+        (old.parent / "audiobook.m4b").write_bytes(b"damaged")
+        with Store(self.root).lock() as store:
+            self.assertEqual(read_inventory(store)[0].manifest, current)
+            store.delete_selected([LibraryEntry(id=self.book.id, title=self.book.title)])
+            self.assertIsNone(store.current_manifest_path(self.book.id))
+
+    def test_inventory_and_plain_reopen_do_not_hash_media(self):
+        from soundbooth_backup.inventory import read_inventory
+
+        self.ready()
+        with patch("soundbooth_backup.filesystem.hash_file", wraps=hash_file) as hashing:
+            with Store(self.root).lock() as store:
+                self.assertEqual(len(read_inventory(store)), 1)
+            self.assertEqual(hashing.call_count, 0)
+
+    def test_rebuild_replaces_unmodified_visible_copy_but_preserves_user_edits(self):
+        old, asset = self.ready()
+        with Store(self.root).lock() as store:
+            visible = store.visible_audiobook(old)
+            run = store.create_run([self.book], {})
+            current = self.publish(store, run, asset, b"new audiobook")
+            self.assertEqual(store.visible_audiobook(current), visible)
+            self.assertEqual(len(list(self.root.glob("*.m4b"))), 1)
+            visible.write_bytes(b"user edit")
+            newer = self.publish(store, run, asset, b"another audiobook")
+            self.assertNotEqual(store.visible_audiobook(newer), visible)
+            self.assertEqual(visible.read_bytes(), b"user edit")
+
+    def test_missing_publication_staging_is_terminal_and_retryable(self):
+        with Store(self.root).lock() as store:
+            run = store.create_run([self.book], {})
+            asset = self.source(store, run)
+            store.fault_hook = lambda stage: (
+                (_ for _ in ()).throw(Crash()) if stage == "publication_prepared" else None
+            )
+            with self.assertRaises(Crash):
+                self.publish(store, run, asset)
+            journal = next((store.root / "publications").glob("*.json"))
+            shutil.rmtree(store.root / json.loads(journal.read_text())["staging"])
+        with Store(self.root).lock() as store:
+            self.assertFalse(journal.exists())
+            self.assertTrue(self.publish(store, run, asset).exists())
+
+    def test_missing_current_protection_clears_after_repair_but_lost_ledger_requires_acknowledgement(self):
+        path, _ = self.ready()
+        pointer = path.parent.parent.parent / "CURRENT"
+        pointer.unlink()
+        with Store(self.root).lock() as store:
+            self.assertIsNotNone(
+                store.db.execute("SELECT 1 FROM storage_meta WHERE key='cleanup_disabled'").fetchone()
+            )
+        pointer.write_text(path.parent.name + "\n")
+        with Store(self.root).lock() as store:
+            self.assertIsNone(
+                store.db.execute("SELECT 1 FROM storage_meta WHERE key='cleanup_disabled'").fetchone()
+            )
+            with store.db:
+                store.db.execute("INSERT INTO storage_meta VALUES('cleanup_disabled','lost run ledger')")
+            store.reconcile()
+            with self.assertRaises(StorageFailure):
+                store.cleanup()
+            store.reset_recovery()
+            store.cleanup()
+
+    def test_split_recovers_without_duplicate_children_at_each_boundary(self):
+        from soundbooth_backup.models import LibraryEntry
+
+        for boundary in (
+            "split_prepared",
+            "split_child_created",
+            "split_stage_moved",
+            "split_parent_abandoned",
+        ):
+            with self.subTest(boundary=boundary):
+                root = self.base / boundary
+                other = self.book.model_copy(update={"id": "b2"})
+                with Store(root).lock() as store:
+                    entries = [
+                        LibraryEntry(id=book.id, title=book.title).model_dump(mode="json")
+                        for book in (self.book, other)
+                    ]
+                    run = store.create_run([self.book, other], {"entries": entries})
+                    (store.stage(run, self.book.id) / "partial").write_bytes(b"saved work")
+
+                    def fault(stage, expected=boundary):
+                        if stage == expected:
+                            raise Crash()
+
+                    store.fault_hook = fault
+                    with self.assertRaises(Crash):
+                        store.split_run(run, {self.book.id})
+                with Store(root).lock() as recovered:
+                    self.assertEqual(recovered.load_run(run)["status"], "Abandoned")
+                    children = [row for row in recovered.list_runs() if row["id"] != run]
+                    self.assertEqual(len(children), 2)
+                    child = next(row for row in children if row["books"][0]["id"] == self.book.id)
+                    self.assertEqual(
+                        (recovered.stage(child["id"], self.book.id) / "partial").read_bytes(), b"saved work"
+                    )
+                    self.assertFalse(list((recovered.root / "splits").glob("*.json")))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -116,9 +226,8 @@ class StorageTests(unittest.TestCase):
         (self.root / "An author - A book.m4b").unlink()
         with patch("soundbooth_backup.storage.shutil.disk_usage") as usage:
             usage.return_value.free = 0
-            with self.assertRaisesRegex(StorageFailure, "free space"):
-                with Store(self.root).lock():
-                    pass
+            with Store(self.root).lock() as store:
+                self.assertTrue(any("free space" in warning for warning in store.warnings))
         self.assertTrue((manifest.parent / "audiobook.m4b").exists())
         with Store(self.root).lock() as store:
             self.assertTrue(store.visible_audiobook(manifest).exists())
@@ -184,6 +293,7 @@ class StorageTests(unittest.TestCase):
         with patch("soundbooth_backup.filesystem.hash_file", wraps=hash_file) as hashing:
             with store.lock():
                 store.verify(manifest)
+                store.visible_audiobook(manifest)
                 baseline = hashing.call_count
                 store.current(self.book.id)
                 store.verify(manifest)
@@ -191,6 +301,8 @@ class StorageTests(unittest.TestCase):
                 store.visible_audiobook(manifest)
                 self.assertEqual(hashing.call_count, baseline)
             with store.lock():
+                self.assertEqual(hashing.call_count, baseline)
+                store.verify(manifest)
                 self.assertGreater(hashing.call_count, baseline)
 
     def test_selected_folder_named_soundbooth_is_not_reinterpreted_as_internal_storage(self):

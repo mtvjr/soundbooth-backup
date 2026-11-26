@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from .errors import BlockedCapacity, IntegrityFailure
+from .checkpoints import Candidate
 from .models import DomainValue, PositiveInt, fingerprint
 from .stages import JobState, Kind
 
@@ -28,6 +29,7 @@ class Job:
     dependencies: tuple[str, ...]
     result: dict[str, Any] | None = None
     error: str | None = None
+    candidate: Candidate | None = None
 
 
 class Ledger:
@@ -105,6 +107,11 @@ class Ledger:
                 or (evidence is not None and not isinstance(evidence, dict))
             ):
                 raise IntegrityFailure("Malformed persistent job evidence")
+            try:
+                candidate_data = evidence.pop("candidate", None) if evidence else None
+                candidate = Candidate.model_validate(candidate_data) if candidate_data is not None else None
+            except ValueError:
+                raise IntegrityFailure("Malformed persistent candidate evidence") from None
             result.append(
                 Job(
                     id=row["id"],
@@ -114,15 +121,26 @@ class Ledger:
                     subject=row["subject"],
                     state=row["state"],
                     dependencies=tuple(dependencies),
-                    result=evidence,
+                    result=evidence or None,
                     error=row["error"],
+                    candidate=candidate,
                 )
             )
         return result
 
-    def state(self, key: str, state: JobState, result: dict | None = None, error: str | None = None):
+    def state(
+        self,
+        key: str,
+        state: JobState,
+        result: dict | None = None,
+        error: str | None = None,
+        *,
+        candidate: Candidate | None = None,
+    ):
         if state not in {"pending", "running", "done", "failed", "blocked", "cancelled"}:
             raise ValueError("Invalid job state")
+        if candidate is not None:
+            result = {**(result or {}), "candidate": candidate.model_dump(mode="json")}
         with self.connection:
             self.connection.execute(
                 """UPDATE work_jobs SET state=?,result=?,error=?,
@@ -145,8 +163,12 @@ class Ledger:
                 if job.kind == Kind.CLEAR_CACHE and job.state == "done":
                     continue  # A completed destructive preflight must never run again during recovery.
                 if job.book_id not in completed:
+                    candidate = (
+                        {"candidate": job.candidate.model_dump(mode="json")} if job.candidate else None
+                    )
                     self.connection.execute(
-                        "UPDATE work_jobs SET state='pending',result=NULL,error=NULL WHERE id=?", (job.id,)
+                        "UPDATE work_jobs SET state='pending',result=?,error=NULL WHERE id=?",
+                        (json.dumps(candidate) if candidate is not None else None, job.id),
                     )
                 else:
                     self.connection.execute("UPDATE work_jobs SET state='done' WHERE id=?", (job.id,))
@@ -194,6 +216,17 @@ class Resources:
         self.reservations: dict[str, Reservation] = {}
         self._backlog: dict[str, int] = {}
         self._lock = threading.RLock()
+        self._capacity_version = 0
+
+    @property
+    def capacity_version(self) -> int:
+        with self._lock:
+            return self._capacity_version
+
+    def capacity_changed(self):
+        """Notify the scheduler after deleting working files outside reservations."""
+        with self._lock:
+            self._capacity_version += 1
 
     @property
     def backlog(self) -> dict[str, int]:
@@ -206,14 +239,18 @@ class Resources:
 
     def remove_backlog(self, book_id: str, chapter_id: str):
         with self._lock:
-            self._backlog.pop(f"{book_id}:{chapter_id}", None)
+            if self._backlog.pop(f"{book_id}:{chapter_id}", None) is not None:
+                self._capacity_version += 1
 
     def drop_book(self, book_id: str):
         # Failed work remains on disk/resumable, but no longer starves the live verification queue.
         with self._lock:
+            before = len(self._backlog)
             self._backlog = {
                 key: size for key, size in self._backlog.items() if not key.startswith(book_id + ":")
             }
+            if len(self._backlog) < before:
+                self._capacity_version += 1
 
     def admit_body(self, length: int | None):
         with self._lock:
@@ -258,7 +295,14 @@ class Resources:
 
     def release(self, key: str):
         with self._lock:
-            self.reservations.pop(key, None)
+            reservation = self.reservations.pop(key, None)
+            if reservation is not None:
+                try:
+                    freed = reservation.remaining > 0
+                except BlockedCapacity:
+                    freed = False  # Releasing ownership must never mask the worker's failure.
+                if freed:
+                    self._capacity_version += 1
 
     def status(self) -> dict[str, int]:
         with self._lock:

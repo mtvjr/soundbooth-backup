@@ -60,6 +60,60 @@ class AudioIdentityTests(unittest.TestCase):
     shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None, "FFmpeg tools required"
 )
 class AudioTests(unittest.TestCase):
+    def test_broken_stdin_close_does_not_skip_other_child_cleanup(self):
+        from unittest.mock import Mock
+        from soundbooth_backup.audio import _Child
+
+        child = object.__new__(_Child)
+        child._stopping = threading.Event()
+        child.process = Mock()
+        child.process.poll.return_value = 1
+        child.process.stdin.close.side_effect = BrokenPipeError("exited encoder")
+        child._pumps = [Mock()]
+        child._reader = Mock()
+        child.close()
+        child.process.stdout.close.assert_called_once()
+        child.process.stderr.close.assert_called_once()
+        child._reader.join.assert_called_once()
+
+    def test_series_only_show_tag_is_required(self):
+        source = self.tone(duration=0.1)
+        book = Book(
+            id="b",
+            title="Book",
+            series="Series",
+            chapters=(Chapter(id="c", title="Scene", duration_seconds=0.1),),
+        )
+        evidence = self.audio.inspect_source(source)
+        output = self.audio.build(book, [source], [evidence], None, self.root / "result.m4b")
+        probe = self.audio._probe(output, None)
+        probe["format"]["tags"].pop("show")
+        with patch.object(self.audio, "_probe", return_value=probe):
+            with self.assertRaisesRegex(InvalidMedia, "series"):
+                self.audio.validate_m4b(output, book, [evidence.frames], False)
+
+    def test_crlf_and_nul_metadata_are_canonical_before_encoding(self):
+        source = self.tone(duration=0.1)
+        book = Book(
+            id="b",
+            title="A\r\nTitle",
+            author="An\x00 Author",
+            series="Series",
+            description="Line one\r\nLine two\rLine three",
+            contributors=("Narrator\rName",),
+            chapters=(Chapter(id="c", title="Scene\rOne", duration_seconds=0.1),),
+        )
+        self.assertNotIn("\r", book.description)
+        self.assertNotIn("\x00", book.author)
+        evidence = self.audio.inspect_source(source)
+        output = self.audio.build(book, [source], [evidence], None, self.root / "result.m4b")
+        self.audio.validate_m4b(output, book, [evidence.frames], False)
+
+    def test_writer_does_not_reclassify_body_errors_as_scratch_lock_failures(self):
+        with self.assertRaisesRegex(BrokenPipeError, "encoder"):
+            with _writer(self.root):
+                raise BrokenPipeError("encoder")
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="audio-test-")
         self.addCleanup(self.directory.cleanup)

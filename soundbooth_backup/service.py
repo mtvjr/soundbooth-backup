@@ -29,8 +29,10 @@ from .provider import RemoteBook, SoundboothProvider
 from .storage import Store
 from .manifests import read_manifest, verify_files, verify_audiobook, resolve_record
 from .stages import STAGES, Lane, ProgressStatus, task_count
-from .records import Manifest
-from .maintenance import clear_book_cache, reclaim_originals, prepare_fresh_backup
+from .records import Manifest, build_fingerprint
+from .checkpoints import Candidate
+from .filesystem import check_file, hash_file, safe_path
+from .maintenance import clear_book_cache
 
 
 TASK_ACTIVITY = {
@@ -128,9 +130,15 @@ class BookContext:
 
 
 @dataclass(frozen=True)
-class TransferResult:
+class CandidateResult:
     path: Path
+    candidate: Candidate
     remote: RemoteBook | None = None
+
+
+@dataclass(frozen=True)
+class CandidateRejected:
+    """Saved scratch is absent, changed, or no longer matches this build."""
 
 
 @dataclass(frozen=True)
@@ -152,7 +160,7 @@ class ExistingResult:
     manifest: Manifest
 
 
-WorkerResult = RemoteBook | TransferResult | SourceResult | PathResult | ExistingResult
+WorkerResult = RemoteBook | CandidateResult | CandidateRejected | SourceResult | PathResult | ExistingResult
 
 
 @dataclass(frozen=True)
@@ -187,7 +195,7 @@ class RunSession:
     resources: Resources
     pools: dict[Lane, ThreadPoolExecutor]
     active: dict[Future[WorkerResult], RunningJob] = field(default_factory=dict)
-    deferred_capacity: set[str] = field(default_factory=set)
+    deferred_capacity: dict[str, int] = field(default_factory=dict)
     network_stopped: str | None = None
     fatal: Exception | None = None
 
@@ -276,14 +284,19 @@ class BackupService:
                 book = Book.model_validate(value)
                 context = contexts[book.id]
                 context.book = book
-                completed = self.store.completed_generation(resume_id, book.id)
-                if completed:
-                    captured = self.store.verify_audiobook(completed)
-                    if captured.book != book:
-                        raise IntegrityFailure("Completed generation differs from the frozen run snapshot")
-                    context.complete(completed, reused=captured.run_id != resume_id)
-                    completed_books.add(book.id)
-                    self.progress(f"Already published; retaining {book.title}")
+                try:
+                    completed = self.store.completed_generation(resume_id, book.id)
+                    if completed:
+                        captured = self.store.verify_audiobook(completed)
+                        if captured.book != book:
+                            raise IntegrityFailure(
+                                "Completed generation differs from the frozen run snapshot"
+                            )
+                        context.complete(completed, reused=captured.run_id != resume_id)
+                        completed_books.add(book.id)
+                        self.progress(f"Already published; retaining {book.title}")
+                except IntegrityFailure as error:
+                    context.fail(error)
             run_id = resume_id
             self.store.set_run_status(run_id, "Active")
         else:
@@ -389,23 +402,29 @@ class BackupService:
             context = session.contexts[job.book_id]
             try:
                 result = future.result()
-                if self.cancel.is_set() or session.fatal:
+                if session.fatal or (self.cancel.is_set() and job.kind == Kind.FETCH):
                     session.ledger.state(job.id, "cancelled")
                     continue
+                # A worker returning normally has completed its contract. Retain
+                # installable results even if cancellation arrived just afterwards.
                 self._accept(
                     session.id, job, context, result, session.contexts, session.ledger, session.resources
                 )
-                session.deferred_capacity.clear()
             except BlockedCapacity:
-                session.deferred_capacity.add(job.id)
+                session.deferred_capacity[job.id] = session.resources.capacity_version
                 session.ledger.state(job.id, "pending")
-            except (IntegrityFailure, StorageFailure) as error:
+            except StorageFailure as error:
                 session.fatal = error
                 self.cancel.set()
                 context.fail(error)
                 session.ledger.state(job.id, "failed", error=str(error))
             except (AuthenticationRequired, PersistentNetworkFailure, ProviderSchemaChanged) as error:
-                session.network_stopped = str(error)
+                # Artwork is public and independent of the authenticated provider.
+                # Malformed metadata also belongs to its individual title.
+                if isinstance(error, AuthenticationRequired) or (
+                    isinstance(error, PersistentNetworkFailure) and job.kind != Kind.COVER_DOWNLOAD
+                ):
+                    session.network_stopped = str(error)
                 context.fail(error)
                 session.ledger.state(job.id, "failed", error=str(error))
             except (BackupError, OSError, ValueError) as error:
@@ -429,6 +448,10 @@ class BackupService:
                 session.ledger.state(job.id, "blocked", error=session.network_stopped)
 
     def _admit_ready(self, session: RunSession) -> bool:
+        version = session.resources.capacity_version
+        session.deferred_capacity = {
+            key: blocked_at for key, blocked_at in session.deferred_capacity.items() if blocked_at == version
+        }
         running_lanes = {running.lane for running in session.active.values()}
         ready = session.ledger.ready(session.id)
         order = {book_id: i for i, book_id in enumerate(session.contexts)}
@@ -442,6 +465,7 @@ class BackupService:
                 for j in session.ledger.jobs(session.id)
                 if j.kind in transfer_kinds
                 and j.state in ("pending", "running")
+                and j.id not in session.deferred_capacity
                 and not session.contexts[j.book_id].error
             ),
             default=len(order),
@@ -463,10 +487,12 @@ class BackupService:
                     self._notify_progress(session.contexts, session.ledger.jobs(session.id))
                     try:
                         with self.cache_mutation(context.entry.id) if self.cache_mutation else nullcontext():
-                            count = prepare_fresh_backup(
-                                self.store, context.entry, session.id, replace_backup=job.subject == "replace"
+                            count = self.store.prepare_fresh_backup(
+                                context.entry, session.id, replace_backup=job.subject == "replace"
                             )
                         session.ledger.state(job.id, "done", {"cleared_items": count})
+                        if count:
+                            session.resources.capacity_changed()
                     except (BackupError, OSError) as error:
                         context.fail(f"Clearing cache failed: {error}")
                         session.ledger.state(job.id, "failed", error=context.error)
@@ -477,26 +503,37 @@ class BackupService:
                     self._notify_progress(session.contexts, session.ledger.jobs(session.id))
                     try:
                         count = clear_book_cache(self.store.root, session.id, job.book_id)
-                        count += reclaim_originals(self.store, job.book_id)
+                        count += self.store.reclaim_originals(job.book_id)
                         session.ledger.state(job.id, "done", {"temporary_files_removed": count})
+                        if count:
+                            session.resources.capacity_changed()
                         self.progress(f"{context.entry.title}: cleanup complete")
                     except (BackupError, OSError) as error:
                         context.fail(f"Cleanup failed: {error}")
                         session.ledger.state(job.id, "failed", error=context.error)
                     admitted = True
                     continue
-                lane = STAGES[job.kind].lane
+                lane = "verify" if job.candidate else STAGES[job.kind].lane
                 assert lane is not None
                 if lane in running_lanes or (lane == "network" and session.network_stopped):
                     continue
-                if self._use_cached_input(session, job, context):
+                try:
+                    cached = self._use_cached_input(session, job, context)
+                except (IntegrityFailure, InvalidMedia, ValueError) as error:
+                    context.fail(error)
+                    session.ledger.state(job.id, "failed", error=str(error))
+                    admitted = True
+                    continue
+                if cached:
                     admitted = True
                     continue
                 if job.kind == Kind.DOWNLOAD and not session.resources.can_download():
                     continue
                 work = self.store.stage(session.id, job.book_id) / f"{job.id}-{uuid.uuid4().hex}"
-                reserve = self._scratch_bytes(job, context)
+                reserve = 0 if job.candidate else self._scratch_bytes(job, context)
                 if not session.resources.reserve(job.id, reserve, work):
+                    session.deferred_capacity[job.id] = session.resources.capacity_version
+                    admitted = True
                     continue
                 session.ledger.state(job.id, "running")
                 self.progress(
@@ -528,11 +565,15 @@ class BackupService:
                 "done",
                 {"manifest": str(context.published.relative_to(self.store.root))},
             )
+        except BlockedCapacity:
+            session.deferred_capacity[job.id] = session.resources.capacity_version
+            session.ledger.state(job.id, "pending")
         except (BackupError, OSError, ValueError) as error:
-            session.fatal = error
             context.fail(error)
             session.ledger.state(job.id, "failed", error=str(error))
-            self.cancel.set()
+            if isinstance(error, (StorageFailure, OSError)):
+                session.fatal = error
+                self.cancel.set()
 
     def _use_cached_input(self, session: RunSession, job: Job, context: BookContext) -> bool:
         if job.kind == Kind.COVER_DOWNLOAD:
@@ -611,6 +652,18 @@ class BackupService:
     def _execute(self, job: Job, context: BookContext, work: Path, resources: Resources) -> WorkerResult:
         if self.cancel.is_set():
             raise Cancelled("Backup cancelled")
+        if job.candidate:
+            candidate = job.candidate
+            if not candidate.path.startswith(f"staging/{job.run_id}/{job.book_id}/"):
+                raise IntegrityFailure("Saved candidate is outside its run and book")
+            path = safe_path(self.store.root, candidate.path)
+            try:
+                valid = hash_file(path) == (candidate.sha256, candidate.size)
+            except (OSError, IntegrityFailure):
+                valid = False
+            if job.kind == Kind.BUILD:
+                valid = valid and candidate.build_fingerprint == self._build_fingerprint(context)
+            return CandidateResult(path, candidate) if valid else CandidateRejected()
         if job.kind == Kind.FETCH:
             if context.book:
                 return self.provider.refresh(context.book, context.entry)
@@ -640,7 +693,7 @@ class BackupService:
                 on_headers=lambda length: resources.admit_transfer(job.id, length),
                 refresh_url=refresh_url,
             )
-            return TransferResult(path, remote)
+            return CandidateResult(path, self._candidate(path), remote)
         if job.kind == Kind.VERIFY:
             cached = context.sources.get(job.subject)
             path = self.store.asset_path(cached) if cached else context.candidates[job.subject]
@@ -660,7 +713,7 @@ class BackupService:
                 expected_types=("image/jpeg", "image/png", "image/webp", "image/avif"),
                 max_bytes=20 * 1024**2,
             )
-            return TransferResult(path)
+            return CandidateResult(path, self._candidate(path))
         if job.kind == Kind.COVER_VERIFY:
             output = work / "cover.jpg"
             self.audio.normalize_cover(context.candidates["cover"], output, cancel=self.cancel)
@@ -677,7 +730,7 @@ class BackupService:
                 settings=self.options.audio,
                 cancel=self.cancel,
             )
-            return PathResult(output)
+            return CandidateResult(output, self._candidate(output, self._build_fingerprint(context)))
         if job.kind == Kind.VALIDATE:
             assert context.output
             self.audio.validate_m4b(
@@ -701,6 +754,10 @@ class BackupService:
         ledger: Ledger,
         resources: Resources,
     ):
+        saved_candidate = None
+        if isinstance(result, CandidateRejected):
+            ledger.state(job.id, "cancelled" if self.cancel.is_set() else "pending")
+            return
         if job.kind == Kind.FETCH:
             assert isinstance(result, RemoteBook)
             context.book, context.remote = result.book, result
@@ -755,9 +812,10 @@ class BackupService:
                     ledger.state(pending.id, "done", {"reused_generation": result.path.parent.name})
             self.progress(f"Reused verified completed backup: {context.book.title}")
         elif job.kind in (Kind.DOWNLOAD, Kind.COVER_DOWNLOAD):
-            assert isinstance(result, TransferResult)
+            assert isinstance(result, CandidateResult)
             subject = job.subject if job.kind == Kind.DOWNLOAD else "cover"
             context.candidates[subject] = result.path
+            saved_candidate = result.candidate
             if result.remote:
                 context.remote = result.remote
             if job.kind == Kind.DOWNLOAD:
@@ -778,9 +836,30 @@ class BackupService:
             assert isinstance(result, PathResult)
             context.cover = self.store.adopt(result.path, job.book_id, None, "cover", None, run_id)
         elif job.kind == Kind.BUILD:
-            assert isinstance(result, PathResult)
+            assert isinstance(result, CandidateResult)
             context.output = result.path
-        ledger.state(job.id, "done")
+            saved_candidate = result.candidate
+        ledger.state(job.id, "done", candidate=saved_candidate)
+
+    def _candidate(self, path: Path, build_key: str | None = None) -> Candidate:
+        """Called only by workers; the coordinator records immutable evidence."""
+        sha, size = hash_file(path)
+        return Candidate(
+            path=path.relative_to(self.store.root).as_posix(),
+            sha256=sha,
+            size=size,
+            build_fingerprint=build_key,
+        )
+
+    def _build_fingerprint(self, context: BookContext) -> str:
+        assert context.book is not None
+        return build_fingerprint(
+            context.book,
+            [context.sources[c.id] for c in context.book.chapters],
+            context.cover,
+            self.options.audio,
+            self.audio.normalization,
+        )
 
     @staticmethod
     def _has_cache_clear(ledger: Ledger, run_id: str, book_id: str) -> bool:
@@ -809,13 +888,16 @@ def _evidence(asset: Asset) -> AudioEvidence:
 
 
 def verify_completed_audiobook(
-    path: Path, audio: AudioTools, cancel: threading.Event | None = None
+    path: Path, audio: AudioTools, cancel: threading.Event | None = None, *, audiobook: Path | None = None
 ) -> Manifest:
     """Deep-check the finished audiobook against its captured, previously validated timeline."""
     path = path / "manifest.json" if path.is_dir() else path
     manifest = verify_audiobook(path)
+    target = audiobook if audiobook is not None else path.parent / manifest.audio.path
+    if audiobook is not None:
+        check_file(target, manifest.audio)
     audio.validate_m4b(
-        path.parent / manifest.audio.path,
+        target,
         manifest.book,
         [_evidence(record).frames for record in manifest.sources],
         manifest.cover is not None,

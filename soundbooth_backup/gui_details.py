@@ -26,6 +26,8 @@ class MetadataPanel(QScrollArea):
         self.content_layout.addWidget(self.body)
         self.content_layout.addStretch()
         self.fields: dict[str, QLabel] = {}
+        self._structure = None
+        self._cover_data = None
         self.setWidget(content)
 
     @staticmethod
@@ -75,6 +77,27 @@ class MetadataPanel(QScrollArea):
 
     def show_metadata(self, title, information, description, chapters, identifiers, cover, notice=""):
         self.heading.setText(title)
+        structure = (
+            title,
+            tuple(name for name, _ in information),
+            bool(description),
+            tuple(name for name, _ in chapters),
+            tuple(name for name, _ in identifiers),
+        )
+        if structure == self._structure:
+            for name, text in [*information, *chapters, *identifiers]:
+                if self.fields[name].text() != text:
+                    self.fields[name].setText(text)
+            if description and self.fields["Description"].text() != description:
+                self.fields["Description"].setText(description)
+            status = self.fields["Status"]
+            if status.text() != notice:
+                status.setText(notice)
+            status.setVisible(bool(notice))
+            if cover != self._cover_data:
+                self._update_cover(cover, bool(information))
+            return
+        self._structure = structure
         old = self.body
         self.content_layout.removeWidget(old)
         old.hide()
@@ -95,12 +118,16 @@ class MetadataPanel(QScrollArea):
             self._section(layout, "Chapters", chapters)
         if identifiers:
             self._section(layout, "Identifiers", identifiers)
-        if notice:
-            value = self._label(notice)
-            value.setAccessibleName("Metadata status")
-            layout.addWidget(value)
-            self.fields["Status"] = value
+        value = self._label(notice)
+        value.setAccessibleName("Metadata status")
+        value.setVisible(bool(notice))
+        layout.addWidget(value)
+        self.fields["Status"] = value
         self.content_layout.insertWidget(2, self.body)
+        self._update_cover(cover, bool(information))
+
+    def _update_cover(self, cover, information):
+        self._cover_data = cover
         self.cover.clear()
         self.cover.setText("No cover available" if information else "Select a book to view its cover")
         if cover:

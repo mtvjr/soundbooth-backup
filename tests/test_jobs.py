@@ -12,6 +12,39 @@ from soundbooth_backup.jobs import BudgetSettings, Kind, Ledger, Reservation, Re
 
 
 class JobTests(unittest.TestCase):
+    def test_typed_candidate_roundtrips_without_leaking_into_generic_result(self):
+        from soundbooth_backup.checkpoints import Candidate
+
+        with Ledger(self.root / "state.sqlite3") as ledger:
+            key = ledger.add("run", "book", Kind.DOWNLOAD, "chapter")
+            evidence = Candidate(path="staging/run/book/source.mp3", sha256="a" * 64, size=10)
+            ledger.state(key, "done", candidate=evidence)
+            job = ledger.jobs("run")[0]
+            self.assertEqual(job.candidate, evidence)
+            self.assertIsNone(job.result)
+            ledger.reset_for_resume("run")
+            job = ledger.jobs("run")[0]
+            self.assertEqual(job.candidate, evidence)
+            self.assertEqual(job.state, "pending")
+
+    def test_capacity_version_changes_only_when_capacity_is_released(self):
+        resources = Resources(self.root, BudgetSettings(safety_bytes=0))
+        initial = resources.capacity_version
+        resources.add_backlog("b", "c", 10)
+        self.assertEqual(resources.capacity_version, initial)
+        resources.reserve("completed", 10, self.root / "completed")
+        (self.root / "completed" / "data").write_bytes(b"0123456789")
+        resources.release("completed")
+        self.assertEqual(resources.capacity_version, initial)
+        resources.remove_backlog("b", "missing")
+        self.assertEqual(resources.capacity_version, initial)
+        resources.remove_backlog("b", "c")
+        self.assertGreater(resources.capacity_version, initial)
+        version = resources.capacity_version
+        resources.reserve("unused", 10, self.root / "unused")
+        resources.release("unused")
+        self.assertGreater(resources.capacity_version, version)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

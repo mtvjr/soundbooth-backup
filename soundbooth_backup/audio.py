@@ -44,10 +44,11 @@ def _writer(directory: Path):
     token = None
     try:
         descriptor = open_writer_lock(directory / ".audio-writer.lock")
-        token = _WRITER_FDS.set((descriptor,))
-        yield
     except OSError as exc:
         raise StorageFailure("Audio scratch directory is busy or cannot be written") from exc
+    try:
+        token = _WRITER_FDS.set((descriptor,))
+        yield
     finally:
         if token is not None:
             _WRITER_FDS.reset(token)
@@ -176,9 +177,14 @@ class _Child:
                 self.process.wait()
         for pump in self._pumps:
             pump.join(timeout=2)
+        # Closing a buffered encoder pipe can flush into an already exited child.
+        # Cleanup must preserve the original failure and still release every stream.
         for stream in (self.process.stdin, self.process.stdout):
             if stream:
-                stream.close()
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         self._reader.join(timeout=2)
         if self.process.stderr:
             self.process.stderr.close()
@@ -522,7 +528,11 @@ class AudioTools:
                 for source, evidence in zip(sources, evidences, strict=True):
                     if self._frames(source, cancel, encoder) != evidence.frames:
                         raise InvalidMedia("Source decoded frame count changed during build")
-                encoder.process.stdin.close()
+                try:
+                    encoder.process.stdin.close()
+                except OSError as exc:
+                    _check(cancel)
+                    raise InvalidMedia("AAC encoder stopped before input was closed") from exc
                 encoder.wait(cancel, "Continuous AAC encoding")
             _check(cancel)
             install_without_replacement(candidate, output)
@@ -555,7 +565,7 @@ class AudioTools:
         tags = probe.get("format", {}).get("tags", {})
         if tags.get("title", "") != book.title or tags.get("artist", "") != book.author:
             raise InvalidMedia("M4B title or author does not match the frozen book")
-        if (book.season and book.series and tags.get("show", "") != book.series_label) or (
+        if tags.get("show", "") != book.series_label or (
             book.ordinal and tags.get("episode_id", "") != book.ordinal
         ):
             raise InvalidMedia("M4B series or sequence does not match the frozen book")

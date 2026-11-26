@@ -27,15 +27,21 @@ jobs:
       - name: Install macOS runtime tools
         if: runner.os == 'macOS'
         run: brew list --versions ffmpeg || brew install ffmpeg
-      - name: Install application and checks
-        run: python -m pip install '.[gui]' ruff mypy types-pywin32
+      - uses: astral-sh/setup-uv@v6
+      - name: Check dependency lock and install application
+        run: |
+          uv lock --check
+          uv sync --locked --extra gui
+          uv pip install ruff mypy types-pywin32
       - name: Check formatting and lint
-        run: ruff check --no-cache soundbooth_backup tests
+        run: |
+          uv run --locked --extra gui ruff format --check soundbooth_backup tests
+          uv run --locked --extra gui ruff check --no-cache soundbooth_backup tests
       - name: Check application types
-        run: mypy --follow-imports=silent soundbooth_backup
+        run: uv run --locked --extra gui mypy --follow-imports=silent soundbooth_backup
       - name: Confirm audio tools
         run: |
           ffmpeg -version
           ffprobe -version
       - name: Run tests
-        run: python -m unittest discover -s tests -q
+        run: uv run --locked --extra gui python -m unittest discover -s tests -q

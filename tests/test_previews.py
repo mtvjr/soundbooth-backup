@@ -29,12 +29,29 @@ class PreviewTests(unittest.TestCase):
             started, release, backup_waiting = threading.Event(), threading.Event(), threading.Event()
             order = []
 
-            def book(book_id, entry=None):
+            def handler(request):
+                book_id = request.url.path.rsplit("/", 1)[-1]
                 order.append(book_id)
                 if book_id == "a":
                     started.set()
                     if not release.wait(3):
                         raise AssertionError("Current metadata task was not released")
+                return httpx.Response(200, json={})
+
+            clients = []
+
+            def client_factory(token, settings, **kwargs):
+                client = NetworkClient(
+                    token,
+                    NetworkSettings(interval=0, mib_per_second=0),
+                    transport=httpx.MockTransport(handler),
+                    **kwargs,
+                )
+                clients.append(client)
+                return client
+
+            def book(book_id, entry=None):
+                clients[0].json("https://soundbooth.app/book/" + book_id)
                 return RemoteBook(
                     Book(
                         id=book_id,
@@ -56,7 +73,7 @@ class PreviewTests(unittest.TestCase):
             thread = threading.Thread(target=backup)
             try:
                 with (
-                    patch("soundbooth_backup.desktop.NetworkClient"),
+                    patch("soundbooth_backup.desktop.NetworkClient", side_effect=client_factory),
                     patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
                 ):
                     provider.return_value.book.side_effect = book
@@ -126,11 +143,13 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(client.bytes("https://soundbooth.app/test"), b"ok")
         self.assertEqual(starts, [0, 2])
 
-    def test_queue_allows_nested_source_refresh_requests(self):
+    def test_explicit_lease_releases_after_task_failure(self):
         queue = TransferQueue()
-        with queue.slot(0, threading.Event()):
-            with queue.slot(10, threading.Event()):
-                self.assertEqual(queue._owner, threading.get_ident())
+        with self.assertRaisesRegex(ValueError, "synthetic"):
+            with queue.slot(0, threading.Event()) as lease:
+                self.assertIs(queue._owner, lease)
+                raise ValueError("synthetic")
+        self.assertIsNone(queue._owner)
 
     def test_new_generation_invalidates_preview_without_discarding_saved_cover(self):
         with tempfile.TemporaryDirectory() as directory:

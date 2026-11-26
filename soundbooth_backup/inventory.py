@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from .errors import BackupError
 from .jobs import Ledger
 from .models import Book, LibraryEntry
 from .service import BookProgress
@@ -61,13 +62,18 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
     results: list[LocalBackup] = []
     with Ledger(store.db_path) as ledger:
         for book_id in sorted(book_ids):
-            manifest_path = store.current(book_id)
+            manifest_path = None
             audiobook = None
             book: Book | None = None
-            if manifest_path:
-                manifest = read_manifest(manifest_path)
-                book = manifest.book
-                audiobook = store.visible_audiobook(manifest_path)
+            inventory_error = None
+            try:
+                manifest_path = store.current_manifest_path(book_id)
+                if manifest_path:
+                    manifest = read_manifest(manifest_path)
+                    book = manifest.book
+                    audiobook = store.visible_audiobook(manifest_path, verify=False)
+            except (BackupError, OSError, ValueError, KeyError) as exc:
+                inventory_error = str(exc)
             duration = sum(chapter.duration_seconds for chapter in book.chapters) if book else None
             try:
                 size = audiobook.stat().st_size if audiobook else None
@@ -99,7 +105,15 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
                 if frozen:
                     total = task_count(frozen, {job.kind for job in jobs})
                 if run["status"] in ("Active", "Resumable"):
-                    finished = store.completed_generation(run["id"], book_id)
+                    try:
+                        finished = (
+                            store.completed_generation(run["id"], book_id, verify=False)
+                            if not inventory_error
+                            else None
+                        )
+                    except (BackupError, OSError, ValueError, KeyError) as exc:
+                        inventory_error = str(exc)
+                        finished = None
                     cleanup_pending = any(job.kind == Kind.CLEANUP and job.state != "done" for job in jobs)
                     if finished is None or cleanup_pending:
                         run_id = run["id"]
@@ -109,7 +123,18 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
                             (job.error for job in jobs if job.state in ("failed", "blocked") and job.error),
                             None,
                         )
-            if run_id:
+            if inventory_error:
+                results.append(
+                    LocalBackup(
+                        entry=entry,
+                        manifest=manifest_path,
+                        run_id=run_id,
+                        status="failed",
+                        message=inventory_error,
+                        duration_seconds=duration,
+                    )
+                )
+            elif run_id:
                 results.append(
                     LocalBackup(
                         entry=entry,
@@ -126,7 +151,8 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
                     )
                 )
             elif manifest_path and book:
-                assert audiobook is not None
+                if audiobook is None:
+                    continue
                 total = task_count(book, set())
                 results.append(
                     LocalBackup(

@@ -7,3 +7,5 @@
 - This project is in pre-alpha. Make substantial architectural, API, and file-format changes when they improve the design; backward compatibility is not a requirement. When a change affects existing local state, update the installed application settings, download directory, and any stored references so the current installation continues to work. Perform necessary migrations as one-off operations outside the repository; do not retain migration scripts or legacy compatibility code unless the user explicitly requests them.
 
 - This is an AI-managed codebase. Review changes by their correctness, effectiveness, and clarity. The number of edits or affected files is not a quality concern. Prefer designs that are easier to understand and reason about; question changes that make the code harder to understand, even if they reduce line count or use a library.
+
+- Don't be afraid to push back on bad feature requests / decisions from the user. If a suggestion is bad, say so with reasoning. Final say goes with user, but a single push back message can prevent damage.

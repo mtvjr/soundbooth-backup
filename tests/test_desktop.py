@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from soundbooth_backup.provider import RemoteBook
+from soundbooth_backup.network import NetworkSettings
 from soundbooth_backup.models import AudioSettings
 from soundbooth_backup.desktop import DesktopController
 from soundbooth_backup.errors import BackupError, Cancelled, OwnershipError
@@ -21,6 +23,56 @@ from soundbooth_backup.inventory import LocalBackup
 
 
 class DesktopTests(unittest.TestCase):
+    def test_failed_refresh_retains_catalog_and_inventory(self):
+        from soundbooth_backup.errors import AuthenticationRequired
+
+        self.load()
+        before = self.controller.snapshot()
+        with (
+            patch("soundbooth_backup.desktop.NetworkClient"),
+            patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
+        ):
+            provider.return_value.library.side_effect = AuthenticationRequired("Rejected")
+            self.controller.load_library("secret")
+            self.assertEqual(self.controller.snapshot().entries, before.entries)
+            state = self.wait_idle()
+        self.assertEqual(state.entries, before.entries)
+        self.assertEqual(state.local_backups, before.local_backups)
+        self.assertEqual(state.phase, "failed")
+
+    def test_typed_root_is_committed_before_backup_selection(self):
+        self.load()
+        self.controller._local_backups = (
+            LocalBackup(entry=self.entries[0], audiobook=Path("/synthetic/old.m4b")),
+        )
+        other = self.root / "other"
+        with patch.object(self.controller, "_backup_entries", return_value="Done") as backup:
+            self.controller.backup_selected("secret", ["a"], other)
+            self.wait_idle()
+        self.assertEqual(self.controller.root, other)
+        backup.assert_called_once()
+        self.assertEqual(backup.call_args.args[2], other)
+
+    def test_rejected_session_and_highlighting_do_not_restart_network_scan(self):
+        import hashlib
+        from soundbooth_backup.errors import AuthenticationRequired
+
+        self.load()
+        with (
+            patch("soundbooth_backup.desktop.NetworkClient"),
+            patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
+        ):
+            provider.return_value.book.side_effect = AuthenticationRequired("Rejected")
+            self.controller.prefetch_library("secret")
+            self.controller._preview_future.result(timeout=3)
+            self.controller.prioritize_details("b")
+            self.controller.prefetch_library("secret")
+            self.controller._preview_future.result(timeout=3)
+            self.assertEqual(provider.return_value.book.call_count, 1)
+            self.assertEqual(
+                self.controller.snapshot().authentication_failure, hashlib.sha256(b"secret").hexdigest()
+            )
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -190,19 +242,19 @@ class DesktopTests(unittest.TestCase):
             patch("soundbooth_backup.desktop.NetworkClient") as client,
             patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
         ):
-            remote = provider.return_value.book.return_value
-            remote.book, remote.cover_url = book, "https://cdn.example/cover.png"
+            provider.return_value.book.return_value = RemoteBook(book, {}, "https://cdn.example/cover.png")
             client.return_value.__enter__.return_value.bytes.return_value = b"cover"
-            self.controller.load_details("secret", "b")
-            state = self.wait_idle()
+            self.controller._entries = (self.entries[1],)
+            self.controller.prioritize_details("b")
+            self.controller.prefetch_library("secret")
+            self.controller._preview_future.result(timeout=3)
+            state = self.controller.snapshot()
             self.assertEqual(state.detail_book, book)
             self.assertEqual(state.detail_cover, b"cover")
             provider.return_value.book.assert_called_once_with("b", entry=self.entries[1])
             request = client.return_value.__enter__.return_value.bytes.call_args
             self.assertFalse(request.kwargs["authenticated"])
             self.assertEqual(request.kwargs["max_bytes"], 8 * 1024 * 1024)
-        with self.assertRaises(ValueError):
-            self.controller.load_details("changed", "b")
 
     def test_cover_failure_preserves_metadata_and_new_library_clears_details(self):
         self.load()
@@ -213,11 +265,13 @@ class DesktopTests(unittest.TestCase):
             patch("soundbooth_backup.desktop.NetworkClient") as client,
             patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
         ):
-            remote = provider.return_value.book.return_value
-            remote.book, remote.cover_url = book, "https://cdn.example/cover.jpg"
+            provider.return_value.book.return_value = RemoteBook(book, {}, "https://cdn.example/cover.jpg")
             client.return_value.__enter__.return_value.bytes.side_effect = BackupError("Unavailable")
-            self.controller.load_details("secret", "a")
-            state = self.wait_idle()
+            self.controller._entries = (self.entries[0],)
+            self.controller.prioritize_details("a")
+            self.controller.prefetch_library("secret")
+            self.controller._preview_future.result(timeout=3)
+            state = self.controller.snapshot()
         self.assertEqual(state.detail_book, book)
         self.assertIn("Cover unavailable", state.detail_error)
         self.assertIsNone(state.error)
@@ -257,15 +311,14 @@ class DesktopTests(unittest.TestCase):
             patch("soundbooth_backup.desktop.NetworkClient") as client,
             patch("soundbooth_backup.desktop.SoundboothProvider") as provider,
         ):
-            remote = provider.return_value.book.return_value
-            remote.cover_url = "https://cdn.example/cover.jpg"
+            provider.return_value.book.side_effect = lambda book_id, entry: RemoteBook(
+                books[book_id], {}, "https://cdn.example/cover.jpg"
+            )
             client.return_value.__enter__.return_value.bytes.return_value = b"cover-bytes"
-            for book_id in ("a", "b"):
-                remote.book = books[book_id]
-                self.controller.load_details("secret", book_id)
-                self.wait_idle()
+            self.controller.prefetch_library("secret")
+            self.controller._preview_future.result(timeout=3)
         with patch("soundbooth_backup.desktop.NetworkClient", side_effect=AssertionError("No network")):
-            self.controller.load_details("secret", "a")
+            self.controller.prioritize_details("a")
             state = self.controller.snapshot()
             self.assertFalse(state.busy)
             self.assertEqual(state.detail_book, books["a"])
@@ -437,9 +490,8 @@ class DesktopTests(unittest.TestCase):
             patch.object(self.controller, "_tools"),
             patch("soundbooth_backup.desktop.rebuild", return_value=Path("/completed/manifest.json")),
         ):
-            self.controller.resume("", "offline-run", self.root)
-            state = self.wait_idle()
-        self.assertIsNone(state.error)
+            self.controller._resume_run("", "offline-run", self.root, NetworkSettings())
+            state = self.controller.snapshot()
         self.assertEqual(state.outputs, ("/completed/manifest.json",))
 
     def test_verify_checks_only_requested_books_and_continues_after_failure(self):
@@ -453,7 +505,7 @@ class DesktopTests(unittest.TestCase):
             for entry in entries
         )
 
-        def verify(path, tools, cancel):
+        def verify(path, tools, cancel, *, audiobook):
             if path.parent.name == "a":
                 raise BackupError("Synthetic invalid audiobook")
             return MagicMock(
@@ -489,7 +541,7 @@ class DesktopTests(unittest.TestCase):
             for entry in self.entries
         )
 
-        def verify(path, tools, cancel):
+        def verify(path, tools, cancel, *, audiobook):
             cancel.set()
             return MagicMock(
                 spec=Manifest,

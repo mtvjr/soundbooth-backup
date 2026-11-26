@@ -150,6 +150,187 @@ class ObservedAudio(AudioTools):
     shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None, "FFmpeg tools required"
 )
 class ServiceTests(unittest.TestCase):
+    def test_cancel_during_checkpoint_check_does_not_reschedule_download(self):
+        from soundbooth_backup.filesystem import hash_file
+
+        first_cancel = threading.Event()
+        download = self.provider.client.download
+
+        def finish(*args, **kwargs):
+            path = download(*args, **kwargs)
+            first_cancel.set()
+            return path
+
+        with patch.object(self.provider.client, "download", side_effect=finish):
+            stopped = self.run_backup(self.entries[:1], cancel=first_cancel)
+        cancel = threading.Event()
+
+        def reject_after_cancel(path):
+            _, size = hash_file(path)
+            cancel.set()
+            return "0" * 64, size
+
+        with patch("soundbooth_backup.service.hash_file", side_effect=reject_after_cancel):
+            report = self.run_backup(self.entries[:1], resume=stopped.run_id, cancel=cancel)
+        self.assertTrue(report.cancelled)
+        self.assertTrue(all("BlockedCapacity" not in message for message in report.failures.values()))
+        with Store(self.root).lock(exclusive=False) as store:
+            with Ledger(store.db_path) as ledger:
+                self.assertFalse(
+                    any(job.state in ("pending", "running") for job in ledger.jobs(stopped.run_id))
+                )
+
+    def test_missing_checkpoint_candidate_is_downloaded_again_on_resume(self):
+        cancel = threading.Event()
+        download = self.provider.client.download
+
+        def finish(*args, **kwargs):
+            path = download(*args, **kwargs)
+            cancel.set()
+            return path
+
+        with patch.object(self.provider.client, "download", side_effect=finish):
+            stopped = self.run_backup(self.entries[:1], cancel=cancel)
+        with Store(self.root).lock(exclusive=False) as store:
+            with Ledger(store.db_path) as ledger:
+                job = next(job for job in ledger.jobs(stopped.run_id) if job.candidate)
+                (store.root / job.candidate.path).unlink()
+        first_request = self.provider.client.calls[-1]
+        report = self.run_backup(self.entries[:1], resume=stopped.run_id)
+        self.assertFalse(report.failures)
+        self.assertEqual(len(report.outputs), 1)
+        self.assertEqual(self.provider.client.calls.count(first_request), 2)
+
+    def test_candidate_hashes_run_in_workers_not_the_coordinator(self):
+        from soundbooth_backup.filesystem import hash_file
+
+        threads = []
+
+        def measured(path):
+            threads.append(threading.current_thread().name)
+            return hash_file(path)
+
+        with patch("soundbooth_backup.service.hash_file", side_effect=measured):
+            report = self.run_backup(self.entries[:1])
+        self.assertFalse(report.failures)
+        self.assertTrue(any(name.startswith("download") for name in threads))
+        self.assertTrue(any(name.startswith("build") for name in threads))
+        self.assertNotIn(threading.current_thread().name, threads)
+
+    def test_finished_build_is_reused_after_cancellation(self):
+        cancel = threading.Event()
+        build = self.audio.build
+
+        def finish(*args, **kwargs):
+            output = build(*args, **kwargs)
+            cancel.set()
+            return output
+
+        with patch.object(self.audio, "build", side_effect=finish) as built:
+            cancelled = self.run_backup(self.entries[:1], cancel=cancel)
+            self.assertTrue(cancelled.cancelled)
+            report = self.run_backup(self.entries[:1], resume=cancelled.run_id)
+            self.assertFalse(report.failures)
+            self.assertEqual(len(report.outputs), 1)
+            self.assertEqual(built.call_count, 1)
+
+    def test_damaged_completed_generation_fails_only_its_book(self):
+        first = self.run_backup(self.entries[:1])
+        (first.outputs[0].parent / "audiobook.m4b").write_bytes(b"corrupted generation")
+        report = self.run_backup()
+        self.assertEqual(set(report.failures), {"b1"})
+        self.assertFalse(report.cancelled)
+        self.assertEqual(len(report.outputs), 1)
+        self.assertEqual(read_manifest(report.outputs[0]).book.id, "b2")
+
+    def test_verify_checks_visible_bytes_in_addition_to_hidden_generation(self):
+        from soundbooth_backup.service import verify_completed_audiobook
+
+        report = self.run_backup(self.entries[:1])
+        with Store(self.root).lock() as store:
+            visible = store.visible_audiobook(report.outputs[0])
+        data = visible.read_bytes()
+        visible.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        with self.assertRaisesRegex(IntegrityFailure, "checksum"):
+            verify_completed_audiobook(report.outputs[0], self.audio, audiobook=visible)
+        with Store(self.root).lock() as store:
+            # The inventory is a cheap listing; trust decisions still hash bytes.
+            with self.assertRaises(IntegrityFailure):
+                store.visible_audiobook(report.outputs[0])
+
+    def test_capacity_deferred_first_book_does_not_starve_later_books(self):
+        download = self.provider.client.download
+
+        def limited(url, *args, **kwargs):
+            if url == "b1/c1":
+                raise BlockedCapacity("Synthetic large source")
+            return download(url, *args, **kwargs)
+
+        with patch.object(self.provider.client, "download", side_effect=limited):
+            report = self.run_backup()
+        self.assertEqual(set(report.failures), {"b1"})
+        self.assertEqual(len(report.outputs), 1)
+        self.assertEqual(read_manifest(report.outputs[0]).book.id, "b2")
+        self.assertFalse(report.cancelled)
+
+    def test_public_cover_failure_does_not_open_provider_circuit(self):
+        from soundbooth_backup.errors import PersistentNetworkFailure
+
+        download = self.provider.client.download
+
+        def failing_cover(url, *args, **kwargs):
+            if url == "b1/cover":
+                raise PersistentNetworkFailure("Synthetic public CDN failure")
+            return download(url, *args, **kwargs)
+
+        with patch.object(self.provider.client, "download", side_effect=failing_cover):
+            report = self.run_backup()
+        self.assertEqual(set(report.failures), {"b1"})
+        self.assertEqual(len(report.outputs), 1)
+        self.assertEqual(read_manifest(report.outputs[0]).book.id, "b2")
+        self.assertFalse(report.cancelled)
+
+    def test_publish_capacity_defers_without_cancelling_other_books(self):
+        reserve = Resources.reserve
+        deferred = []
+
+        def limited(resources, key, maximum, directory):
+            if key == "visible-b1" and not deferred:
+                deferred.append(key)
+                return False
+            return reserve(resources, key, maximum, directory)
+
+        with patch.object(Resources, "reserve", limited):
+            report = self.run_backup()
+        self.assertEqual(deferred, ["visible-b1"])
+        self.assertFalse(report.cancelled)
+        self.assertFalse(report.failures)
+        self.assertEqual(len(report.outputs), 2)
+
+    def test_completed_download_is_retained_when_cancellation_arrives_at_return(self):
+        cancel = threading.Event()
+        download = self.provider.client.download
+
+        def finishing(url, *args, **kwargs):
+            result = download(url, *args, **kwargs)
+            cancel.set()
+            return result
+
+        with patch.object(self.provider.client, "download", side_effect=finishing):
+            report = self.run_backup(self.entries[:1], cancel=cancel)
+        with Store(self.root).lock(exclusive=False) as store:
+            with Ledger(store.db_path) as ledger:
+                finished = [
+                    job
+                    for job in ledger.jobs(report.run_id)
+                    if job.kind == Kind.DOWNLOAD and job.state == "done"
+                ]
+                self.assertEqual(len(finished), 1)
+        calls = list(self.provider.client.calls)
+        resumed = self.run_backup(self.entries[:1], resume=report.run_id)
+        self.assertFalse(resumed.failures)
+        self.assertEqual(self.provider.client.calls.count(calls[-1]), 1)
+
     @classmethod
     def setUpClass(cls):
         cls.media_directory = tempfile.TemporaryDirectory(prefix="service-media-")
@@ -210,12 +391,12 @@ class ServiceTests(unittest.TestCase):
     def setUp(self):
         # Archive/export tests deliberately retain chapter fixtures. Production
         # reclamation is exercised separately with keep_originals set to False.
-        from soundbooth_backup.maintenance import reclaim_originals
-
+        reclaim_originals = Store.reclaim_originals
         self.keep_originals = True
-        cleanup = patch(
-            "soundbooth_backup.service.reclaim_originals",
-            side_effect=lambda store, book: 0 if self.keep_originals else reclaim_originals(store, book),
+        cleanup = patch.object(
+            Store,
+            "reclaim_originals",
+            new=lambda store, book: 0 if self.keep_originals else reclaim_originals(store, book),
         )
         cleanup.start()
         self.addCleanup(cleanup.stop)
@@ -526,7 +707,7 @@ class ServiceTests(unittest.TestCase):
                 self.assertIn(clear.id, metadata.dependencies)
         with (
             patch(
-                "soundbooth_backup.service.prepare_fresh_backup",
+                "soundbooth_backup.storage.Store.prepare_fresh_backup",
                 side_effect=AssertionError("Do not repeat a completed clear task"),
             ),
             patch.object(

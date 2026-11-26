@@ -79,7 +79,15 @@ class PreferencesStore:
             warning += " Session could not be restored from the OS credential store."
         return settings, token, warning.strip()
 
-    def save(self, root: str, widths: list[int], token: str | None, windows: dict | None = None) -> str:
+    def save(
+        self,
+        root: str,
+        widths: list[int],
+        token: str | None,
+        windows: dict | None = None,
+        *,
+        clear_token: bool = False,
+    ) -> str:
         from PySide6.QtCore import QSettings
 
         warning = ""
@@ -94,7 +102,7 @@ class PreferencesStore:
                 warning = "Settings could not be saved."
         except OSError:
             warning = "Settings could not be saved."
-        if token is not None and token != self._last_token:
+        if token is not None and token != self._last_token and (token or clear_token):
             try:
                 self.credentials.save(token)
                 self._last_token = token
@@ -124,14 +132,18 @@ class PreferencesSession:
             warning = self.active.result()
             self.active = None
         if self.pending is not None and self.active is None:
-            self.active = self.executor.submit(self.store.save, *self.pending)
+            self.active = self.executor.submit(
+                self.store.save, *self.pending, clear_token=self.pending[2] == ""
+            )
             self.pending = None
         return warning
 
     def close(self):
         # There is at most one active write plus the latest pending edit.
         if self.pending is not None:
-            self.active = self.executor.submit(self.store.save, *self.pending)
+            self.active = self.executor.submit(
+                self.store.save, *self.pending, clear_token=self.pending[2] == ""
+            )
             self.pending = None
         self.executor.shutdown(wait=True)
         self.restore = None

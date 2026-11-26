@@ -67,6 +67,14 @@ class FakeClient:
 
 
 class ProviderTests(unittest.TestCase):
+    def test_length_prefixed_text_does_not_create_fake_model_records(self):
+        text = "Résumé\n2:30 into the story\n"
+        flight = "0:" + json.dumps({"items": [owned()]}) + "\n"
+        flight += "5:T" + format(len(text.encode("utf-8")), "x") + "," + text
+        flight += "6:" + json.dumps({"unused": True}) + "\n"
+        document = "<script>self.__next_f.push(" + json.dumps([1, flight]) + ")</script>"
+        self.assertEqual([entry.id for entry in parse_library(document)], ["b1"])
+
     def test_unused_api_fields_do_not_block_a_selected_book(self):
         data = payload()
         data["streamUrls"]["unused"] = None
