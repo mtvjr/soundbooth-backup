@@ -18,6 +18,8 @@ library.json
 catalog.json
 catalog-*.json
 settings.json
+settings.ini
+settings.ini.lock
 *.har
 *.m4b
 *.m4a

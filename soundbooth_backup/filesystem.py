@@ -12,6 +12,8 @@ import shutil
 import sys
 import threading
 import uuid
+
+from pathvalidate import ValidationError, validate_filename
 from .errors import IntegrityFailure, StorageFailure
 from .platform import full_sync, move_windows
 
@@ -43,11 +45,6 @@ def ensure_directory(path):
     sync_directory(path.parent)
 
 
-_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
-    f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
-}
-
-
 def safe_path(base: Path, relative: str) -> Path:
     p = PurePosixPath(relative)
     if (
@@ -56,10 +53,13 @@ def safe_path(base: Path, relative: str) -> Path:
         or p.is_absolute()
         or any(x in ("", ".", "..") for x in relative.split("/"))
         or "\\" in relative
-        or any(":" in part or part.endswith((" ", ".")) for part in p.parts)
-        or any(part.split(".")[0].upper() in _DEVICE_NAMES for part in p.parts)
     ):
         raise IntegrityFailure("Unsafe relative path")
+    try:
+        for component in p.parts:
+            validate_filename(component, platform="universal", fs_encoding="utf-8")
+    except ValidationError as exc:
+        raise IntegrityFailure("Unsafe relative path") from exc
     base = base.absolute()
     # Ancestors outside this trust boundary may include OS aliases such as
     # macOS /var -> /private/var. Reject links at and inside the owned boundary.

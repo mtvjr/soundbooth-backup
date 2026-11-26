@@ -1,13 +1,8 @@
 """Desktop preferences and OS credentials, separate from managed audio backups."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
-import json
-import os
 from pathlib import Path
 import sys
-import tempfile
-
-from .filesystem import replace_file
 
 
 def default_download_root(downloads: str | Path | None = None) -> Path:
@@ -50,15 +45,32 @@ class PreferencesStore:
         self.credentials = credentials if credentials is not None else SystemCredentials()
         self._last_token: str | None = None
 
+    def _settings(self):
+        # Preferences belong to the optional GUI; CLI imports do not require Qt.
+        from PySide6.QtCore import QSettings
+
+        return QSettings(str(self.directory / "settings.ini"), QSettings.Format.IniFormat)
+
+    def _load_settings(self) -> dict:
+        from PySide6.QtCore import QSettings
+
+        settings = self._settings()
+        settings.sync()
+        if settings.status() != QSettings.Status.NoError:
+            raise OSError("Saved settings could not be read")
+        if not settings.allKeys():
+            return {}
+        return {
+            "download_root": settings.value("download_root", "", type=str),
+            "column_widths": [int(width) for width in settings.value("column_widths", [], type=list)],
+            "window_geometry": settings.value("window_geometry", {}),
+        }
+
     def load(self) -> tuple[dict, str, str]:
         settings, token, warning = {}, "", ""
         try:
-            value = json.loads((self.directory / "settings.json").read_text(encoding="utf-8"))
-            if isinstance(value, dict):
-                settings = value
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
+            settings = self._load_settings()
+        except (OSError, ValueError, TypeError):
             warning = "Saved settings could not be read; using defaults."
         try:
             token = self.credentials.load()
@@ -68,21 +80,18 @@ class PreferencesStore:
         return settings, token, warning.strip()
 
     def save(self, root: str, widths: list[int], token: str | None, windows: dict | None = None) -> str:
+        from PySide6.QtCore import QSettings
+
         warning = ""
         try:
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, name = tempfile.mkstemp(dir=self.directory, prefix=".settings-")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(
-                        {"download_root": root, "column_widths": widths, "window_geometry": windows or {}},
-                        stream,
-                    )
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                replace_file(name, self.directory / "settings.json")
-            finally:
-                Path(name).unlink(missing_ok=True)
+            settings = self._settings()
+            settings.setValue("download_root", root)
+            settings.setValue("column_widths", widths)
+            settings.setValue("window_geometry", windows or {})
+            settings.sync()
+            if settings.status() != QSettings.Status.NoError:
+                warning = "Settings could not be saved."
         except OSError:
             warning = "Settings could not be saved."
         if token is not None and token != self._last_token:

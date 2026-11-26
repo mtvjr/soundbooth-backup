@@ -13,6 +13,8 @@ import sqlite3
 import time
 import unicodedata
 import uuid
+
+from pathvalidate import sanitize_filename
 from .platform import hide_directory, lock_fd, open_writer_lock
 from .errors import IntegrityFailure, OwnershipError, StorageFailure
 from .models import Asset, Book, identifier
@@ -937,9 +939,15 @@ class Store:
         if target is None:
             book = manifest["book"]
             name = unicodedata.normalize("NFC", f"{book['author'] or 'Unknown author'} - {book['title']}")
-            name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name).strip(" .")
-            # Reserve suffix space under common 255-byte filesystem limits.
-            name = name.encode("utf-8")[:200].decode("utf-8", errors="ignore").rstrip(" .")
+            # Leave room for the extension and a collision suffix.
+            name = sanitize_filename(
+                name.strip(" ."),
+                replacement_text="_",
+                platform="universal",
+                max_len=200,
+                fs_encoding="utf-8",
+                validate_after_sanitize=True,
+            )
             target = safe_path(self.download_root, name + ".m4b")
             number = 0
             while target.exists() or target.is_symlink():

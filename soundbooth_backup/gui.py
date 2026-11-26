@@ -31,7 +31,7 @@ from .errors import BackupError
 from .diagnostics import unexpected_failure
 
 
-from .gui_library import LibraryPane
+from .gui_library import LibraryPane, size_text
 from .gui_windows import ActivityWindow
 
 
@@ -158,9 +158,7 @@ class MainWindow(QMainWindow):
         state = self.controller.snapshot()
         rate = state.download_rate
         self.rate_label.setVisible(rate > 0)
-        self.rate_label.setText(
-            f"{rate / 1024**2:.1f} MiB/s" if rate >= 1024**2 else f"{rate / 1024:.0f} KiB/s"
-        )
+        self.rate_label.setText(f"{size_text(round(rate))}/s")
         if state.message or state.phase:
             status = state.message or state.phase
         else:
@@ -266,7 +264,7 @@ class MainWindow(QMainWindow):
             str(self.controller.root),
             [self.library.table.columnWidth(i) for i in range(self.library.table.columnCount())],
             token,
-            {name: bytes(window.saveGeometry()).hex() for name, window in self._utility_windows().items()},
+            {name: window.saveGeometry() for name, window in self._utility_windows().items()},
         )
 
     def _utility_windows(self):
@@ -317,11 +315,8 @@ class MainWindow(QMainWindow):
             if isinstance(geometries, dict):
                 for name, window in self._utility_windows().items():
                     value = geometries.get(name)
-                    if not window.opened and isinstance(value, str) and len(value) <= 16384:
-                        try:
-                            window.restoreGeometry(QByteArray(bytes.fromhex(value)))
-                        except ValueError:
-                            pass
+                    if not window.opened and isinstance(value, QByteArray) and value.size() <= 16384:
+                        window.restoreGeometry(value)
             if warning:
                 self._local_error = warning
         warning = self.preferences.poll()

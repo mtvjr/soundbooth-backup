@@ -9,6 +9,7 @@ import hashlib
 from PySide6.QtCore import (
     Qt,
     QSize,
+    QLocale,
     QUrl,
 )
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QPainter, QPalette
@@ -75,12 +76,7 @@ def duration_text(seconds: float) -> str:
 
 
 def size_text(size: int) -> str:
-    value = float(size)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if value < 1024 or unit == "TiB":
-            return f"{size} B" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    raise AssertionError("Unreachable")
+    return QLocale().formattedDataSize(size, 1, QLocale.DataSizeFormat.DataSizeIecFormat)
 
 
 def episode_ranges(ordinals):

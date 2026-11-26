@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "httpx==0.28.1",
+    "pathvalidate==3.3.1",
     "portalocker[win32]==4.4.2",
     "pywin32==312 ; sys_platform == 'win32'",
 ]

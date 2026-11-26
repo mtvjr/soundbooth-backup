@@ -120,6 +120,20 @@ class GuiTests(unittest.TestCase):
         self.app.processEvents()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
+    def test_file_sizes_and_transfer_rate_follow_locale(self):
+        from PySide6.QtCore import QLocale
+        from soundbooth_backup.gui_library import size_text
+
+        previous = QLocale()
+        try:
+            QLocale.setDefault(QLocale("de_DE"))
+            self.assertEqual(size_text(1536), "1,5 KiB")
+            self.controller.state = replace(self.controller.state, download_rate=1536)
+            self.window._poll()
+            self.assertEqual(self.window.rate_label.text(), "1,5 KiB/s")
+        finally:
+            QLocale.setDefault(previous)
+
     def test_cli_clipboard_uses_existing_qt_application(self):
         from soundbooth_backup.cli import _token
 
@@ -249,7 +263,7 @@ class GuiTests(unittest.TestCase):
 
         dialog = self.window.activity_dialog
         dialog.resize(650, 330)
-        geometry = bytes(dialog.saveGeometry()).hex()
+        geometry = dialog.saveGeometry()
         dialog.resize(760, 420)
         preferences = Mock()
         preferences.restore = Future()
