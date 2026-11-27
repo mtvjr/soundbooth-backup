@@ -46,7 +46,7 @@ class Clock(Protocol):
 
 
 class NetworkSettings(DomainValue):
-    interval: Annotated[FiniteFloat, Field(ge=0)] = 2.0
+    interval: Annotated[FiniteFloat, Field(ge=0)] = 1.0
     mib_per_second: Annotated[FiniteFloat, Field(ge=0)] = 2.0
     retries: Annotated[int, Field(ge=0, le=20)] = 3
     max_asset_bytes: PositiveInt = 2 * 1024**3

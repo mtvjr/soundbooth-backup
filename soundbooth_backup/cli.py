@@ -154,7 +154,7 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--clipboard", action="store_true", help="Read session token from clipboard (requires gui extra)"
         )
-        command.add_argument("--request-interval", type=float, default=2.0)
+        command.add_argument("--request-interval", type=float, default=1.0)
         command.add_argument("--mib-per-second", type=float, default=2.0)
         command.add_argument("--retries", type=int, default=3)
 

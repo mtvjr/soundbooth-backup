@@ -364,7 +364,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(apply_button.isEnabled())
         dialog.interval.setValue(4)
         self.assertTrue(apply_button.isEnabled())
-        self.assertEqual(pane.network_settings().interval, 2)
+        self.assertEqual(pane.network_settings().interval, 1)
         dialog.buttons.button(QDialogButtonBox.StandardButton.Apply).click()
         self.assertEqual(pane.network_settings().interval, 4)
         self.assertFalse(apply_button.isEnabled())
@@ -398,7 +398,7 @@ class GuiTests(unittest.TestCase):
         dialog.reject()
         self.assertEqual(dialog.token.text(), "")
         self.assertEqual(dialog.root_edit.text(), str(original))
-        self.assertEqual(dialog.interval.value(), 2)
+        self.assertEqual(dialog.interval.value(), 1)
         self.assertEqual(self.controller.calls, [])
 
     def test_invalid_folder_prevents_entire_settings_apply_and_reports_inline(self):
@@ -412,7 +412,7 @@ class GuiTests(unittest.TestCase):
             dialog.apply()
             self.assertIn("not a file", dialog.root_error.text())
             self.assertEqual(dialog.applied.token, "")
-            self.assertEqual(dialog.applied.interval, 2)
+            self.assertEqual(dialog.applied.interval, 1)
         dialog.root_edit.setText(str(self.controller.root))
         dialog.apply()
         self.assertEqual(dialog.applied.token, token_fixture())

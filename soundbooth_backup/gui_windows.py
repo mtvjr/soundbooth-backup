@@ -109,7 +109,7 @@ class BackupSettings:
     root: Path
     token: str = field(default="", repr=False)
     include_cover: bool = True
-    interval: float = 2
+    interval: float = 1
     rate: float = 2
 
 

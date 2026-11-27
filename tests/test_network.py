@@ -210,7 +210,7 @@ class NetworkTests(unittest.TestCase):
 
         with self.client(handler, clock) as client:
             self.assertEqual(client.bytes("https://soundbooth.app/start"), b"ok")
-        self.assertEqual([round(x[0], 6) for x in seen], [0, 2, 4])
+        self.assertEqual([round(x[0], 6) for x in seen], [0, 1, 2])
         self.assertIn("private-token", seen[0][1])
         self.assertEqual([x[1] for x in seen[1:]], [None, None])
 
