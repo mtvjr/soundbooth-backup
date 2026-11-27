@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from itertools import pairwise
-from decimal import Decimal, InvalidOperation
 
 from PySide6.QtCore import (
     Qt,
@@ -42,6 +41,7 @@ from PySide6.QtWidgets import (
     QStyle,
 )
 
+from .library_order import ordered_library
 from .gui_details import MetadataPanel
 from .gui_windows import BackupSettingsWindow
 from .gui_thumbnails import CoverThumbnails
@@ -52,18 +52,6 @@ from .session import validate_session_token
 
 from .desktop import DesktopState
 from .qt_progress import EPISODE_ROLE, AUTHOR_ROLE, TitleDelegate, progress_indicator, group_progress
-
-
-def episode_sort_key(ordinal: str):
-    """Sort numbered episodes first, then specials, then missing numbers."""
-    value = ordinal.strip()
-    try:
-        number = Decimal(value)
-        if number.is_finite():
-            return (0, number, "")
-    except InvalidOperation:
-        pass
-    return (1 if value else 2, Decimal(0), value.casefold())
 
 
 def season_number(season: str) -> str:
@@ -688,8 +676,8 @@ class LibraryPane(QWidget):
         return confirmed
 
     def _delete_selected(self):
-        downloaded = set(self._checked_ids(downloaded=True))
-        selected = [entry for entry in self.controller.snapshot().entries if entry.id in downloaded]
+        entries = {entry.id: entry for entry in self.controller.snapshot().entries}
+        selected = [entries[book_id] for book_id in self._checked_ids(downloaded=True)]
         if not selected:
             return
         titles = "\n".join(entry.title for entry in selected[:10])
@@ -753,7 +741,8 @@ class LibraryPane(QWidget):
             self._show_error(exc)
 
     def _replace_backups(self):
-        selected = [entry for entry in self.controller.snapshot().entries if entry.id in self._selected_ids]
+        entries = {entry.id: entry for entry in self.controller.snapshot().entries}
+        selected = [entries[book_id] for book_id in self._checked_ids()]
         if not selected:
             return
         titles = "\n".join(entry.title for entry in selected[:10])
@@ -805,14 +794,7 @@ class LibraryPane(QWidget):
             groups = {}
             authors: dict[tuple[str, str], set[str]] = {}
             episodes: dict[tuple[str, str], list[str]] = {}
-            for entry in sorted(
-                state.entries,
-                key=lambda entry: (
-                    entry.series.casefold(),
-                    entry.season.casefold(),
-                    episode_sort_key(entry.ordinal),
-                ),
-            ):
+            for entry in ordered_library(state.entries):
                 key = (entry.series, entry.season)
                 authors.setdefault(key, set()).add(entry.author.strip())
                 episodes.setdefault(key, []).append(entry.ordinal)

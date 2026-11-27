@@ -600,6 +600,22 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(verified.book, manifest.book)
         self.assertEqual(verified.cover.sha256, manifest.cover.sha256)
 
+    def test_incomplete_metadata_preserves_cached_description_before_freezing(self):
+        from soundbooth_backup.previews import Preview, PreviewCache
+
+        cached = self.books[0].model_copy(update={"description": "Verified episode synopsis"})
+        PreviewCache(self.root).save(self.entries[0], Preview(cached))
+        self.provider.books["b1"] = cached.model_copy(update={"description": ""})
+        report = self.run_backup(self.entries[:1])
+        self.assertFalse(report.failures)
+        self.assertEqual(read_manifest(report.outputs[0]).book.description, cached.description)
+        # No preview is needed to retain the manifest's text on a later incomplete response.
+        (PreviewCache(self.root).root / "previews/b1/metadata.json").unlink()
+        with patch.object(self.audio, "build", side_effect=AssertionError("Do not rebuild")):
+            reused = self.run_backup(self.entries[:1])
+        self.assertFalse(reused.failures)
+        self.assertEqual(reused.outputs, report.outputs)
+
     def test_new_run_reuses_verified_completed_backup_without_download_or_encoding(self):
         first = self.run_backup(self.entries[:1])
         original = first.outputs[0]

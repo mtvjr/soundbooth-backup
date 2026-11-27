@@ -26,6 +26,8 @@ from .errors import (
 from .jobs import BudgetSettings, Job, Kind, Ledger, Resources
 from .models import Asset, AudioEvidence, AudioSettings, Book, Chapter, LibraryEntry
 from .provider import RemoteBook, SoundboothProvider
+from .previews import PreviewCache
+from .synopsis import preserve_description
 from .storage import Store
 from .manifests import resolve_audio, read_manifest, verify_files, verify_audiobook, resolve_record
 from .stages import STAGES, Lane, ProgressStatus, task_count
@@ -752,7 +754,17 @@ class BackupService:
             return
         if job.kind == Kind.FETCH:
             assert isinstance(result, RemoteBook)
+            if context.book is None and not result.book.description.strip():
+                prior = PreviewCache(self.store.download_root).read(context.entry)
+                previous_book = prior.book if prior else None
+                if previous_book is None or not previous_book.description.strip():
+                    path = self.store.manifest_path(context.entry.id)
+                    if path is not None:
+                        previous_book = read_manifest(path).book
+                result = replace(result, book=preserve_description(result.book, previous_book))
             context.book, context.remote = result.book, result
+            for synopsis_warning in result.warnings:
+                self.progress(synopsis_warning)
             self.store.save_frozen_books(run_id, [c.book for c in contexts.values() if c.book])
             dependency = job.id
             if not self._has_cache_clear(ledger, run_id, job.book_id):

@@ -177,6 +177,7 @@ class NetworkClient:
         max_bytes: int,
         expected_types: tuple[str, ...] | None,
         on_headers: Callable[[int | None], None] | None = None,
+        redirect_validator: Callable[[str], str] | None = None,
     ):
         current = validate_url(url)
         allow_auth = authenticated
@@ -209,6 +210,8 @@ class NetworkClient:
                     if redirects == 10 or not response.headers.get("location"):
                         raise UnavailableContent("Invalid transfer redirect")
                     next_url = validate_url(urljoin(current, response.headers["location"]))
+                    if redirect_validator is not None:
+                        redirect_validator(next_url)
                     if urlsplit(next_url).hostname != target.hostname:
                         allow_auth = False
                     if cookie_sent and urlsplit(next_url).path.rstrip("/") in (
@@ -300,6 +303,7 @@ class NetworkClient:
         expected_types: tuple[str, ...] | None,
         on_headers: Callable[[int | None], None] | None = None,
         refresh_url: Callable[[], str] | None = None,
+        redirect_validator: Callable[[str], str] | None = None,
     ):
         if not isinstance(max_bytes, int) or max_bytes <= 0:
             raise ValueError("Transfer byte limit must be positive")
@@ -309,7 +313,9 @@ class NetworkClient:
             sink.truncate()
             try:
                 with self._attempt():
-                    self._transfer(url, sink, authenticated, max_bytes, expected_types, on_headers)
+                    self._transfer(
+                        url, sink, authenticated, max_bytes, expected_types, on_headers, redirect_validator
+                    )
                 return
             except ExpiredLocation:
                 # Location renewal is part of this complete transfer operation:
@@ -343,9 +349,12 @@ class NetworkClient:
         authenticated: bool = True,
         max_bytes: int = 8 * 1024**2,
         expected_types: tuple[str, ...] | None = None,
+        redirect_validator: Callable[[str], str] | None = None,
     ) -> bytes:
         with io.BytesIO() as sink:
-            self._complete(url, sink, authenticated, max_bytes, expected_types)
+            self._complete(
+                url, sink, authenticated, max_bytes, expected_types, redirect_validator=redirect_validator
+            )
             return sink.getvalue()
 
     def json(

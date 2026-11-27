@@ -17,6 +17,7 @@ class Preview:
     book: Book
     cover: bytes = b""
     cover_pending: bool = False
+    synopsis_state: str = "unattempted"
 
 
 class PreviewCache:
@@ -34,18 +35,21 @@ class PreviewCache:
             book = Book.model_validate(value["book"])
             if book.id != entry.id:
                 return None
+            state = value.get("synopsis_state", "unattempted")
+            if state not in {"unattempted", "found", "absent", "unavailable"}:
+                return None
             cover = b""
             if value["cover_sha256"]:
                 path = safe_path(self.root, f"previews/{entry.id}/cover")
                 try:
                     if path.stat().st_size > MAX_COVER_BYTES:
-                        return Preview(book, cover_pending=True)
+                        return Preview(book, cover_pending=True, synopsis_state=state)
                     cover = path.read_bytes()
                 except FileNotFoundError:
-                    return Preview(book, cover_pending=True)
+                    return Preview(book, cover_pending=True, synopsis_state=state)
                 if hashlib.sha256(cover).hexdigest() != value["cover_sha256"]:
-                    return Preview(book, cover_pending=True)
-            return Preview(book, cover, value.get("cover_pending", False))
+                    return Preview(book, cover_pending=True, synopsis_state=state)
+            return Preview(book, cover, value.get("cover_pending", False), state)
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
@@ -61,6 +65,7 @@ class PreviewCache:
                 "book": preview.book.model_dump(mode="json"),
                 "cover_sha256": hashlib.sha256(preview.cover).hexdigest() if preview.cover else None,
                 "cover_pending": preview.cover_pending,
+                "synopsis_state": preview.synopsis_state,
                 "backup_sha256": hash_file(backup)[0] if backup else None,
             },
         )

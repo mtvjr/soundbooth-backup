@@ -23,6 +23,16 @@ from soundbooth_backup.inventory import LocalBackup
 
 
 class DesktopTests(unittest.TestCase):
+    def test_backup_and_deletion_preserve_submitted_visual_order(self):
+        self.load()
+        with patch.object(self.controller, "_backup_entries", return_value="Done") as backup:
+            self.controller.backup("secret", ["b", "a", "b"], self.root)
+            self.wait_idle()
+        self.assertEqual([entry.id for entry in backup.call_args.args[1]], ["b", "a"])
+        with patch.object(self.controller, "_maintain") as maintain:
+            self.controller.delete_selected(["b", "a", "b"], self.root)
+        self.assertEqual([entry.id for entry in maintain.call_args.args[1]], ["b", "a"])
+
     def test_cached_details_does_not_change_highlight_or_start_work(self):
         book = Book(
             id="a",

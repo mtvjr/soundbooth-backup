@@ -30,7 +30,9 @@ from .diagnostics import unexpected_failure
 from .inventory import LocalBackup, read_inventory
 from .manifests import read_manifest, resolve_record
 from .filesystem import write_json, safe_path
+from .library_order import ordered_library
 from .previews import Preview, PreviewCache, MAX_COVER_BYTES
+from .synopsis import preserve_description
 from .transfers import TransferQueue
 
 
@@ -70,6 +72,7 @@ class DesktopController:
         self._preview_future: Future | None = None
         self._preview_cancel = threading.Event()
         self._preview_pause = threading.Event()
+        self._refresh_synopses = False
         self._preview_key: tuple | None = None
         self._preview_selected = ""
         self._preview_scanning = False
@@ -223,6 +226,7 @@ class DesktopController:
                 self._entries = tuple(entries)
                 self._catalog_session = session
                 self._preview_key = None
+                self._refresh_synopses = True
                 self._preview_errors.clear()
                 self._detail_cache.clear()
                 self._cover_versions.clear()
@@ -312,11 +316,13 @@ class DesktopController:
                 local,
                 token if authorized else "",
                 network or NetworkSettings(),
+                self._refresh_synopses,
             )
+            self._refresh_synopses = False
 
-    def _scan_previews(self, root, entries, local, token, settings):
+    def _scan_previews(self, root, entries, local, token, settings, refresh_synopses=False):
         cache = PreviewCache(root)
-        pending = list(entries)
+        pending = list(ordered_library(entries))
         completed: set[str] = set()
 
         active_entry = None
@@ -370,11 +376,18 @@ class DesktopController:
                                 if prior
                                 else b""
                             )
-                            preview = Preview(value.book, artwork)
+                            book = preserve_description(value.book, prior.book if prior else None)
+                            preview = Preview(book, artwork)
                         cache.save(entry, preview, backup=path)
                     except (BackupError, OSError, ValueError):
                         pass
-                if preview is None or preview.cover_pending:
+                if (
+                    preview is None or preview.cover_pending
+                    or (
+                        not preview.book.description.strip()
+                        and (refresh_synopses or preview.synopsis_state == "unattempted")
+                    )
+                ):
                     missing.append(entry)
                 if preview is not None:
                     accept(entry, preview)
@@ -395,23 +408,37 @@ class DesktopController:
                             return
                         entry = next_entry()
                         try:
+                            prior = cache.read(entry, backup=local.get(entry.id))
                             remote = provider.book(entry.id, entry=entry)
-                            artwork = b""
+                            book = preserve_description(remote.book, prior.book if prior else None)
+                            if prior is not None and entry.id in local:
+                                # Enrich the completed snapshot without changing its other labels.
+                                book = prior.book.model_copy(update={"description": book.description})
+                            artwork = prior.cover if prior else b""
+                            cover_pending = prior.cover_pending if prior else False
                             warning = ""
-                            if remote.cover_url:
-                                try:
-                                    artwork = client.bytes(
-                                        remote.cover_url,
-                                        authenticated=False,
-                                        expected_types=("image/jpeg", "image/png", "image/webp"),
-                                        max_bytes=MAX_COVER_BYTES,
-                                    )
-                                except Cancelled:
-                                    raise
-                                except BackupError:
+                            if prior is None or prior.cover_pending:
+                                if remote.cover_url:
+                                    try:
+                                        artwork = client.bytes(
+                                            remote.cover_url,
+                                            authenticated=False,
+                                            expected_types=("image/jpeg", "image/png", "image/webp"),
+                                            max_bytes=MAX_COVER_BYTES,
+                                        )
+                                        cover_pending = False
+                                    except Cancelled:
+                                        raise
+                                    except BackupError:
+                                        cover_pending = True
+                                elif book.cover_required:
+                                    cover_pending = True
+                                if cover_pending:
                                     warning = "Cover unavailable; book metadata has been saved."
-                            preview = Preview(remote.book, artwork, bool(warning))
-                            cache.save(entry, preview)
+                            preview = Preview(book, artwork, cover_pending, remote.synopsis_state)
+                            for message in remote.warnings:
+                                self._emit(message)
+                            cache.save(entry, preview, backup=local.get(entry.id))
                             with self._lock:
                                 self._preview_errors.pop(entry.id, None)
                                 if warning:
@@ -487,10 +514,11 @@ class DesktopController:
         with self._lock:
             if hashlib.sha256(token.encode()).hexdigest() != self._catalog_session:
                 raise ValueError("Your session changed. Refresh Library before selecting books.")
-            wanted = set(selected_ids)
-            entries = [e for e in self._entries if e.id in wanted]
-            if not wanted or len(entries) != len(wanted):
+            known = {entry.id: entry for entry in self._entries}
+            wanted = list(dict.fromkeys(selected_ids))
+            if not wanted or not set(wanted) <= known.keys():
                 raise ValueError("Select at least one title from the loaded library")
+            entries = [known[book_id] for book_id in wanted]
 
         self._start(
             "backing up",
@@ -869,9 +897,11 @@ class DesktopController:
     def delete_selected(self, selected_ids: list[str], root: Path):
         self.change_root(root)
         with self._lock:
-            entries = [entry for entry in self._entries if entry.id in set(selected_ids)]
-        if not entries or {entry.id for entry in entries} != set(selected_ids):
-            raise ValueError("Check books in the library before deleting downloads.")
+            known = {entry.id: entry for entry in self._entries}
+            wanted = list(dict.fromkeys(selected_ids))
+            if not wanted or not set(wanted) <= known.keys():
+                raise ValueError("Check books in the library before deleting downloads.")
+            entries = [known[book_id] for book_id in wanted]
         self._maintain(root, entries)
 
     def _maintain(self, root: Path, entries: list[LibraryEntry]):

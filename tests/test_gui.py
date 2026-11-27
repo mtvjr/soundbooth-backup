@@ -2443,6 +2443,33 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.controller.calls[-1][1][1], ["two", "ten", "next", "z"])
         self.assertEqual(self.controller.state.entries, entries)
 
+    def test_delete_and_replace_confirmations_follow_tree_order(self):
+        entries = (
+            LibraryEntry(id="ten", title="Episode Ten", series="Example", ordinal="10"),
+            LibraryEntry(id="two", title="Episode Two", series="Example", ordinal="2"),
+        )
+        self.controller.state = replace(
+            self.controller.state, entries=entries,
+            local_backups=tuple(LocalBackup(entry, audiobook=Path("/synthetic") / (entry.id + ".m4b"))
+                                for entry in entries),
+        )
+        self.window._poll()
+        pane = self.window.library
+        pane._check_visible(True)
+        pane.search.setText("Episode Ten")
+        with patch.object(pane, "_confirm_destructive", return_value=True) as confirm:
+            pane._delete_selected()
+        self.assertEqual(self.controller.calls[-1][1][0], ["two", "ten"])
+        text = confirm.call_args.args[1]
+        self.assertLess(text.index("Episode Two"), text.index("Episode Ten"))
+        with (patch.object(pane, "_confirm_destructive", return_value=True) as confirm,
+              patch.object(pane, "_backup") as backup):
+            pane._replace_backups()
+        text = confirm.call_args.args[1]
+        self.assertLess(text.index("Episode Two"), text.index("Episode Ten"))
+        backup.assert_called_once_with(replace_existing=True)
+        self.assertEqual(self.controller.state.entries, entries)
+
     def test_group_download_status_precedes_verification_but_failure_still_wins(self):
         from soundbooth_backup.qt_progress import group_progress, progress_indicator
 

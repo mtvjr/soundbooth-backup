@@ -8,17 +8,17 @@ Transient stream/cover locations never enter the descriptive Book snapshot.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from html.parser import HTMLParser
-import json
 import math
 import re
 from urllib.parse import urljoin
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from .errors import ProviderSchemaChanged, SourceChanged, UnavailableContent
+from .errors import ProviderSchemaChanged, SourceChanged, UnavailableContent, PersistentNetworkFailure, InvalidMedia
 from .models import STRICT, Book, Chapter, Duration, LibraryEntry, NonEmptyText, StableID, Title, identifier
 from .network import NetworkClient, validate_url
+from .synopsis import Synopsis, SynopsisState, store_url, parse_synopsis
+from .flight import decode_flight
 
 ORIGIN = "https://soundbooth.app"
 LIBRARY_COMPLETENESS = "unknown"
@@ -29,40 +29,8 @@ class RemoteBook:
     book: Book
     chapter_urls: dict[str, str]
     cover_url: str | None
-
-
-class _FlightParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=False)
-        self.in_script = False
-        self.script: list[str] = []
-        self.chunks: list[str] = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "script":
-            self.in_script = True
-            self.script = []
-
-    def handle_data(self, data):
-        if self.in_script:
-            self.script.append(data)
-
-    def handle_endtag(self, tag):
-        if tag != "script" or not self.in_script:
-            return
-        self.in_script = False
-        script = "".join(self.script)
-        for match in re.finditer(r"self\.__next_f\.push\(\s*", script):
-            try:
-                value, end = json.JSONDecoder().raw_decode(script, match.end())
-            except ValueError:
-                raise ProviderSchemaChanged("Malformed library flight chunk") from None
-            if not script[end:].lstrip().startswith(")"):
-                raise ProviderSchemaChanged("Malformed library flight wrapper")
-            if isinstance(value, list) and len(value) >= 2 and value[0] == 1:
-                if not isinstance(value[1], str):
-                    raise ProviderSchemaChanged("Invalid library flight chunk")
-                self.chunks.append(value[1])
+    synopsis_state: SynopsisState = "unavailable"
+    warnings: tuple[str, ...] = ()
 
 
 def _text(value, field: str, default: str = "") -> str:
@@ -81,59 +49,7 @@ def parse_library(html: str) -> list[LibraryEntry]:
     and malformed owned records fail the entire parse instead of shrinking it.
     The result is an observed list, with completeness explicitly unknown.
     """
-    parser = _FlightParser()
-    parser.feed(html)
-    parser.close()
-    flight = "".join(parser.chunks).encode("utf-8")
-    records: dict[str, object] = {}
-    decoder = json.JSONDecoder()
-    offset = 0
-    while offset < len(flight):
-        match = re.match(rb"([0-9a-f]*):", flight[offset:])
-        if match is None:
-            raise ProviderSchemaChanged("Invalid library record boundary")
-        start = offset + match.end()
-        # React Flight resource hints can omit the record ID. Other rows still
-        # require an ID, including every model referenced by owned collections.
-        if not match[1] and flight[start : start + 1] != b"H":
-            raise ProviderSchemaChanged("Invalid library record boundary")
-        if flight[start : start + 1] == b"T":
-            header = re.match(rb"T([0-9a-f]+),", flight[start:])
-            if header is None:
-                raise ProviderSchemaChanged("Invalid library text record")
-            text_start = start + header.end()
-            offset = text_start + int(header[1], 16)
-            if offset > len(flight):
-                raise ProviderSchemaChanged("Incomplete library text record")
-            try:
-                text = flight[text_start:offset].decode("utf-8")
-            except UnicodeError:
-                raise ProviderSchemaChanged("Invalid library text record encoding") from None
-            record_id = match[1].decode("ascii")
-            if record_id in records and records[record_id] != text:
-                raise ProviderSchemaChanged("Conflicting library model record")
-            records[record_id] = text
-            continue
-        end = flight.find(b"\n", start)
-        end = len(flight) if end < 0 else end
-        try:
-            payload = flight[start:end].decode("utf-8").rstrip("\r")
-        except UnicodeError:
-            raise ProviderSchemaChanged("Invalid library record encoding") from None
-        offset = end + 1
-        # Module, hint and error rows are not JSON model records.
-        if not payload or payload[0] not in '[{"0123456789-tfn':
-            continue
-        try:
-            value, consumed = decoder.raw_decode(payload)
-        except ValueError:
-            raise ProviderSchemaChanged("Malformed library model record") from None
-        if consumed != len(payload):
-            raise ProviderSchemaChanged("Invalid library model record boundary")
-        record_id = match[1].decode("ascii")
-        if record_id in records and records[record_id] != value:
-            raise ProviderSchemaChanged("Conflicting library model record")
-        records[record_id] = value
+    records = decode_flight(html)
     found: dict[str, LibraryEntry] = {}
 
     def resolve(value, seen=frozenset()):
@@ -235,6 +151,7 @@ class _BookMetadata(_ProviderRecord):
     author: object = None
     series: str | _Series | None = None
     description: str | None = None
+    sitePage: object = None
 
 
 class _ChapterMetadata(_ProviderRecord):
@@ -268,7 +185,10 @@ class SoundboothProvider:
         except UnicodeError:
             raise ProviderSchemaChanged("Library page is not valid UTF-8") from None
 
-    def book(self, book_id: str, entry: LibraryEntry | None = None, no_cover: bool = False) -> RemoteBook:
+    def book(
+        self, book_id: str, entry: LibraryEntry | None = None, no_cover: bool = False,
+        *, enrich: bool = True,
+    ) -> RemoteBook:
         try:
             identifier(book_id)
         except (ValueError, TypeError):
@@ -316,10 +236,30 @@ class SoundboothProvider:
             )
         except (KeyError, ValueError, TypeError, OverflowError, UnavailableContent):
             raise ProviderSchemaChanged("Malformed provider book metadata or source location") from None
-        return RemoteBook(book, chapter_urls, cover_url)
+        state: SynopsisState = "found" if book.description.strip() else "absent"
+        warnings: tuple[str, ...] = ()
+        if enrich and not book.description.strip():
+            outcome = self.synopsis(book_id, metadata.sitePage)
+            state, warnings = outcome.state, outcome.warnings
+            book = book.model_copy(update={"description": outcome.text})
+        return RemoteBook(book, chapter_urls, cover_url, state, warnings)
+
+    def synopsis(self, book_id: str, url: object) -> Synopsis:
+        if url is None:
+            return Synopsis("absent")
+        try:
+            target = store_url(url)
+            page = self.client.bytes(
+                target, authenticated=False, expected_types=("text/html",),
+                max_bytes=8 * 1024**2, redirect_validator=store_url,
+            ).decode("utf-8")
+            text = parse_synopsis(page, book_id, target)
+            return Synopsis("found" if text.strip() else "absent", text)
+        except (UnavailableContent, ProviderSchemaChanged, PersistentNetworkFailure, InvalidMedia, UnicodeError):
+            return Synopsis("unavailable", warnings=("Episode synopsis unavailable; audio backup can continue.",))
 
     def refresh(self, frozen: Book, entry: LibraryEntry | None = None) -> RemoteBook:
-        fresh = self.book(frozen.id, entry=entry, no_cover=not frozen.cover_required)
+        fresh = self.book(frozen.id, entry=entry, no_cover=not frozen.cover_required, enrich=False)
         if fresh.book.source_key != frozen.source_key:
             raise SourceChanged("The selected book's ordered chapters or source descriptors changed")
         if frozen.cover_required and fresh.cover_url is None:
