@@ -594,12 +594,12 @@ class GuiTests(unittest.TestCase):
             self.controller.state, authentication_failure=hashlib.sha256(token.encode()).hexdigest()
         )
         self.window._poll()
-        self.assertEqual(pane.token_status.text(), "✕")
+        self.assertEqual(pane.token_status.text(), "Session expired or rejected. Copy a new cookie.")
         self.assertIn("rejected", pane.token_status.toolTip())
         self.assertTrue(pane.load_button.isEnabled())
         pane.token.setText(token_fixture("A256GCM"))
         pane.settings_dialog.apply()
-        self.assertEqual(pane.token_status.text(), "✓")
+        self.assertEqual(pane.token_status.text(), "Cookie format looks valid.")
         pane.settings_dialog.include_cover.setChecked(False)
         self.window._poll()
         self.assertTrue(pane.cover_notice.isHidden())
@@ -1445,7 +1445,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(self.window.library.load_button.isEnabled())
         self.window.library.token.setText("https://soundbooth.app/player/library")
         self.assertIn("website address", self.window.library.token_status.toolTip())
-        self.assertEqual(self.window.library.token_status.text(), "✕")
+        self.assertTrue(self.window.library.token_status.text().startswith("Invalid cookie:"))
         self.assertEqual(
             self.window.library.token_status.accessibleDescription(),
             self.window.library.token_status.toolTip(),
@@ -1457,8 +1457,8 @@ class GuiTests(unittest.TestCase):
         self.window.library.settings_dialog.apply()
         self.assertTrue(self.window.library.load_button.isEnabled())
         self.assertIn("Refresh Library to check access", self.window.library.token_status.toolTip())
-        self.assertEqual(self.window.library.token_status.text(), "✓")
-        self.assertEqual(self.window.library.token_status.accessibleName(), "Session cookie format valid")
+        self.assertEqual(self.window.library.token_status.text(), "Cookie format looks valid.")
+        self.assertEqual(self.window.library.token_status.accessibleName(), "Cookie format looks valid.")
         self.window.library._load_library()
         self.assertEqual(self.controller.calls[-1][1][0], token)
         self.window.library.token.setText("truncated")
@@ -1466,20 +1466,49 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(self.window.library.load_button.isEnabled())
         self.assertEqual(self.window.library.session_token(), token)
         self.assertNotIn(token, self.window.library.token_status.toolTip())
-        self.assertEqual(self.window.library.token_status.text(), "✕")
+        self.assertTrue(self.window.library.token_status.text().startswith("Invalid cookie:"))
         self.window.library.token.clear()
+        self.assertEqual(self.window.library.token_status.text(), "Paste your session cookie to connect.")
         self.assertIn("Paste your session cookie", self.window.library.token_status.toolTip())
         self.window.show()
         self.app.processEvents()
         dialog = self.window.library.settings_dialog
         dialog.present()
         self.app.processEvents()
-        icon = self.window.library.token_status.mapTo(
-            dialog, self.window.library.token_status.rect().center()
+        status = self.window.library.token_status.mapTo(
+            dialog, self.window.library.token_status.rect().topLeft()
         )
-        field = self.window.library.token.mapTo(dialog, self.window.library.token.rect().center())
-        self.assertLess(icon.x(), field.x())
-        self.assertLess(abs(icon.y() - field.y()), 3)
+        field = self.window.library.token.mapTo(dialog, self.window.library.token.rect().bottomLeft())
+        self.assertEqual(status.x(), field.x())
+        self.assertGreater(status.y(), field.y())
+
+    def test_cookie_is_green_only_after_online_verification_of_that_value(self):
+        import hashlib
+        from PySide6.QtGui import QPalette
+
+        pane = self.window.library
+        token = token_fixture()
+        pane.token.setText(token)
+        pane.settings_dialog.apply()
+        self.assertEqual(pane.token_status.text(), "Cookie format looks valid.")
+        grey = pane.token_status.palette().color(QPalette.ColorRole.WindowText)
+        fingerprint = hashlib.sha256(token.encode()).hexdigest()
+        self.controller.state = replace(self.controller.state, authentication_verified=fingerprint)
+        self.window._poll()
+        self.assertEqual(pane.token_status.text(), "Cookie verified.")
+        green = pane.token_status.palette().color(QPalette.ColorRole.WindowText)
+        self.assertNotEqual(grey, green)
+        self.assertGreater(green.green(), green.red())
+        pane.token.setText(token_fixture("A256GCM"))
+        self.assertEqual(pane.token_status.text(), "Cookie format looks valid.")
+        pane.token.setText(token)
+        self.assertEqual(pane.token_status.text(), "Cookie verified.")
+        self.controller.state = replace(self.controller.state, authentication_failure=fingerprint)
+        self.window._poll()
+        self.assertEqual(pane.token_status.text(), "Session expired or rejected. Copy a new cookie.")
+        red = pane.token_status.palette().color(QPalette.ColorRole.WindowText)
+        self.assertGreater(red.red(), red.green())
+        self.assertNotIn(token, pane.token_status.text())
 
     def test_application_launch_and_external_stop_exit_cleanly(self):
         import threading

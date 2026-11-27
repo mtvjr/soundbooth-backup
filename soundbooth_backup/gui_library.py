@@ -803,7 +803,9 @@ class LibraryPane(QWidget):
         return image
 
     def update_state(self, state: DesktopState, *, allow_details: bool = True) -> None:
-        self.settings_dialog.set_authentication_failure(state.authentication_failure)
+        self.settings_dialog.set_authentication_status(
+            state.authentication_failure, state.authentication_verified
+        )
         self.cover_notice.setVisible(not self.settings_dialog.applied.include_cover)
         mutable = (
             self.load_button,

@@ -123,21 +123,21 @@ class BackupSettingsWindow(UtilityWindow):
         self._commit = commit
         self._editable = True
         self._authentication_failure = None
+        self._authentication_verified = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(16)
         library = QGroupBox("Library")
         form = QGridLayout(library)
-        form.setColumnStretch(2, 1)
+        form.setColumnStretch(1, 1)
         self.token = QLineEdit()
         self.token.setEchoMode(QLineEdit.EchoMode.Password)
         self.token.setPlaceholderText("Paste session cookie")
         self.token.setAccessibleName("Session cookie")
         self.token.setToolTip("Insert the value of __Secure-authjs.session-token from soundbooth.app.")
         self.token_status = QLabel()
-        self.token_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.token_status.setMinimumWidth(20)
-        self.token_status.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.token_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.token_status.setWordWrap(True)
         self.token_error = self._error_label()
         self.root_edit = QLineEdit(str(root))
         self.root_edit.setAccessibleName("Backup folder")
@@ -147,21 +147,21 @@ class BackupSettingsWindow(UtilityWindow):
         self.root_error = self._error_label()
         for row, caption, control in (
             (0, "Session cookie", self.token),
-            (2, "Backup folder", self.root_edit),
+            (3, "Backup folder", self.root_edit),
         ):
             label = QLabel(caption)
             label.setBuddy(control)
             form.addWidget(
                 label, row, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
-            form.addWidget(control, row, 2)
-        form.addWidget(self.token_status, 0, 1)
+            form.addWidget(control, row, 1)
+        form.addWidget(self.token_status, 1, 1, 1, 2)
         self.guide_button = QPushButton("How to connect…")
         self.guide_button.clicked.connect(self.setup_requested.emit)
-        form.addWidget(self.guide_button, 0, 3)
-        form.addWidget(self.token_error, 1, 2, 1, 2)
-        form.addWidget(self.pick_root, 2, 3)
-        form.addWidget(self.root_error, 3, 2, 1, 2)
+        form.addWidget(self.guide_button, 0, 2)
+        form.addWidget(self.token_error, 2, 1, 1, 2)
+        form.addWidget(self.pick_root, 3, 2)
+        form.addWidget(self.root_error, 4, 1, 1, 2)
         layout.addWidget(library)
         options = QGroupBox("Backup options")
         options_form = QFormLayout(options)
@@ -296,35 +296,42 @@ class BackupSettingsWindow(UtilityWindow):
     def _validate_token(self):
         try:
             validate_session_token(self.token.text())
-            valid, message = True, "Format looks valid. Apply, then Refresh Library to check access."
+            valid, message = True, "Apply, then Refresh Library to check access."
         except ValueError as error:
             valid, message = False, str(error)
-        rejected = (
-            self._authentication_failure == hashlib.sha256(self.token.text().strip().encode()).hexdigest()
-        )
+        fingerprint = hashlib.sha256(self.token.text().strip().encode()).hexdigest()
+        rejected = self._authentication_failure == fingerprint
+        verified = valid and not rejected and self._authentication_verified == fingerprint
         if rejected:
-            valid, message = False, "Soundbooth rejected this session. Copy a new session cookie."
-        self.token_status.setText("✓" if valid else "✕")
+            valid, message = False, "Session expired or rejected. Copy a new cookie."
         palette = self.token_status.palette()
         dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
-        color = ("#70d68c" if dark else "#237a3b") if valid else ("#ff8078" if dark else "#b42318")
-        palette.setColor(QPalette.ColorRole.WindowText, QColor(color))
+        if not self.token.text().strip():
+            text = message = "Paste your session cookie to connect."
+            color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText)
+        elif verified:
+            text = "Cookie verified."
+            message = "Verified by a successful library refresh in this app session."
+            color = QColor("#70d68c" if dark else "#237a3b")
+        elif valid:
+            text = "Cookie format looks valid."
+            color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText)
+        else:
+            text = message if rejected else f"Invalid cookie: {message}"
+            color = QColor("#ff8078" if dark else "#b42318")
+        self.token_status.setText(text)
+        palette.setColor(QPalette.ColorRole.WindowText, color)
         self.token_status.setPalette(palette)
         self.token_status.setToolTip(message)
-        self.token_status.setAccessibleName(
-            "Session cookie rejected"
-            if rejected
-            else "Session cookie format valid"
-            if valid
-            else "Session cookie format invalid"
-        )
+        self.token_status.setAccessibleName(text)
         self.token_status.setAccessibleDescription(message)
         if self.token_error.text():
             self.token_error.clear()
 
-    def set_authentication_failure(self, fingerprint):
-        if fingerprint != self._authentication_failure:
-            self._authentication_failure = fingerprint
+    def set_authentication_status(self, failure, verified):
+        if (failure, verified) != (self._authentication_failure, self._authentication_verified):
+            self._authentication_failure = failure
+            self._authentication_verified = verified
             self._validate_token()
 
     def reject(self):

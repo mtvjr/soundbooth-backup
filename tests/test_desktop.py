@@ -118,7 +118,12 @@ class DesktopTests(unittest.TestCase):
             state = self.wait_idle()
         self.assertEqual(state.authentication_failure, hashlib.sha256(b"synthetic-session").hexdigest())
         self.assertNotIn("synthetic-session", repr(state))
-        self.assertIsNone(self.load("synthetic-session").authentication_failure)
+        self.assertIsNone(state.authentication_verified)
+        refreshed = self.load("synthetic-session")
+        self.assertIsNone(refreshed.authentication_failure)
+        self.assertEqual(refreshed.authentication_verified, hashlib.sha256(b"synthetic-session").hexdigest())
+        self.controller._record_session_rejection("synthetic-session")
+        self.assertIsNone(self.controller.snapshot().authentication_verified)
 
     def test_completed_discovery_after_restart_checks_and_relinks_visible_files(self):
         book = Book(

@@ -53,6 +53,7 @@ class DesktopState:
     preview_message: str = ""
     durations: tuple[tuple[str, float], ...] = ()
     authentication_failure: str | None = None
+    authentication_verified: str | None = None
     download_rate: float = 0.0
 
 
@@ -92,6 +93,7 @@ class DesktopController:
         self._detail_cache: OrderedDict[str, tuple[Book, bytes]] = OrderedDict()
         self._durations: dict[str, float] = {}
         self._authentication_failure: str | None = None
+        self._authentication_verified: str | None = None
         self._book_progress: tuple[BookProgress, ...] = ()
         self._local_backups: tuple[LocalBackup, ...] = ()
 
@@ -115,6 +117,7 @@ class DesktopController:
                 preview_message=self._preview_message,
                 durations=tuple(self._durations.items()),
                 authentication_failure=self._authentication_failure,
+                authentication_verified=self._authentication_verified,
                 download_rate=self._transfers.download_rate(),
             )
 
@@ -171,6 +174,7 @@ class DesktopController:
         with self._lock:
             if error is None and phase == "complete" and self._phase == "loading library":
                 self._authentication_failure = None
+                self._authentication_verified = hashlib.sha256(self._secret.encode()).hexdigest()
             self._message, self._phase = self._safe(message), phase
             self._error = self._safe(error) if error else None
             self._logs.append(self._message)
@@ -179,6 +183,8 @@ class DesktopController:
     def _record_session_rejection(self, token):
         with self._lock:
             self._authentication_failure = hashlib.sha256(token.encode()).hexdigest()
+            if self._authentication_verified == self._authentication_failure:
+                self._authentication_verified = None
 
     def _tools(self, options: Options | None = None) -> AudioTools:
         return AudioTools(self.ffmpeg, self.ffprobe, (options or Options()).audio, self._cancel)
