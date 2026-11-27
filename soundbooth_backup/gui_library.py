@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from itertools import pairwise
 from decimal import Decimal, InvalidOperation
 
 from PySide6.QtCore import (
@@ -13,10 +14,17 @@ from PySide6.QtCore import (
     Signal,
     QTimer,
     QUrl,
+    QEvent,
 )
-from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPalette
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QPainter, QPalette
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QGridLayout,
+    QFormLayout,
+    QSizePolicy,
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
     QHeaderView,
     QLabel,
     QLineEdit,
@@ -100,6 +108,7 @@ class LibraryPane(QWidget):
     """Library selection, progress cells, and metadata previews."""
 
     group_expansion_changed = Signal()
+    compact_changed = Signal(bool)
 
     def __init__(self, controller, show_error, start_action, parent=None):
         super().__init__(parent)
@@ -120,9 +129,21 @@ class LibraryPane(QWidget):
         self._selection_timer.timeout.connect(self._update_selection_count)
         self._last_entries = None
         self._detail_rendered = None
+        self.compact = False
+        self._compact_progress_width = None
+        self.metrics_hidden = False
+        self._wide_widths = [420, 180, 100, 100]
+        self._wide_splitter = [880, 320]
+        self._details_dialog = None
+        self._dialog_book_id = None
+        self._dialog_rendered = None
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.timeout.connect(self._adapt_layout)
         self.thumbnails = CoverThumbnails()
         self._build()
         self._sync_settings()
+        self.search.setFocus()
 
     def _build(self):
         box = QVBoxLayout(self)
@@ -143,20 +164,21 @@ class LibraryPane(QWidget):
         self.load_button.setToolTip("Refresh your library from Soundbooth Theater.")
         self.load_button.clicked.connect(self._load_library)
 
-        row = QHBoxLayout()
-        row.addWidget(self.load_button)
+        self.toolbar = QFormLayout()
+        self.toolbar.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.toolbar.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.toolbar_fields = QWidget(self)
+        self.toolbar_fields_layout = QHBoxLayout(self.toolbar_fields)
+        self.toolbar_fields_layout.setContentsMargins(0, 0, 0, 0)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Filter title, series, season, or author")
         self.search.setAccessibleName("Filter library")
         self.search.textChanged.connect(self._render_library)
-        row.addWidget(self.search, 1)
         self.select_visible = QPushButton("Select visible")
         self.select_visible.clicked.connect(lambda: self._check_visible(True))
         self.select_none = QPushButton("Select none")
         self.select_none.clicked.connect(self._clear_selection)
-        row.addWidget(self.select_visible)
-        row.addWidget(self.select_none)
-        box.addLayout(row)
+        box.addLayout(self.toolbar)
 
         self.table = QTreeWidget()
         self.table.setColumnCount(4)
@@ -168,14 +190,16 @@ class LibraryPane(QWidget):
         self.table.setIconSize(QSize(36, 36))
         self.table.setItemDelegateForColumn(0, TitleDelegate(self.table))
         self.table.setAlternatingRowColors(True)
-        self.table.setMinimumHeight(280)
+        self.table.setMinimumHeight(160)
         self.table.setEditTriggers(QTreeWidget.EditTrigger.NoEditTriggers)
         self.table.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.header().setStretchLastSection(False)
         self.table.header().setMinimumSectionSize(24)
+        self.table.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(0, 420)
         for col, width in ((1, 180), (2, 100), (3, 100)):
             self.table.setColumnWidth(col, width)
+        self.table.header().sectionResized.connect(self._column_resized)
         self.table.itemExpanded.connect(lambda item: self._remember_expansion(item, True))
         self.table.itemCollapsed.connect(lambda item: self._remember_expansion(item, False))
         self.table.itemChanged.connect(self._selection_changed)
@@ -191,7 +215,7 @@ class LibraryPane(QWidget):
         self.library_stack.addWidget(self.table)
         self.library_stack.addWidget(self.empty_message)
         self.library_splitter.addWidget(self.library_stack)
-        sidebar = QWidget()
+        sidebar = self.sidebar = QWidget()
         sidebar.setMinimumWidth(260)
         detail_layout = QVBoxLayout(sidebar)
         detail_layout.setContentsMargins(0, 0, 0, 0)
@@ -205,6 +229,7 @@ class LibraryPane(QWidget):
         self.library_splitter.setStretchFactor(0, 3)
         self.library_splitter.setStretchFactor(1, 1)
         self.library_splitter.setSizes([880, 320])
+        self.library_splitter.splitterMoved.connect(self._remember_splitter)
         box.addWidget(self.library_splitter, 1)
 
         self.selection_count = QLabel("0 selected")
@@ -222,30 +247,357 @@ class LibraryPane(QWidget):
         self.replace_action = menu.addAction("Replace Backups 🗑️")
         self.replace_action.triggered.connect(self._replace_backups)
         self.backup_button.setMenu(menu)
-        actions = QHBoxLayout()
+        self.actions_layout = QGridLayout()
         self.selection_note = QLabel()
+        self.selection_note.setWordWrap(True)
         self.selection_note.setTextFormat(Qt.TextFormat.PlainText)
-        actions.addWidget(self.selection_note)
-        actions.addStretch()
+        box.addWidget(self.selection_note)
         self.cover_notice = QLabel("Cover art off")
         self.cover_notice.setToolTip("New backups will omit cover art.")
         self.cover_notice.hide()
-        actions.addWidget(self.cover_notice)
-        actions.addSpacing(10)
-        actions.addWidget(self.selection_count)
         self.verify_button = QPushButton("Verify")
         self.verify_button.setToolTip("Check selected backups for damage.")
         self.verify_button.clicked.connect(self._verify_checked)
         self.delete_button = QPushButton("Delete selected")
         self.delete_button.setToolTip("Delete selected backups")
         self.delete_button.clicked.connect(self._delete_selected)
-        for button in (
+        self.compact_actions = QFormLayout()
+        self.compact_actions.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.compact_actions.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.selection_actions = QWidget(self)
+        self.selection_actions_layout = QHBoxLayout(self.selection_actions)
+        self.selection_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.backup_actions = QWidget(self)
+        self.backup_actions_layout = QHBoxLayout(self.backup_actions)
+        self.backup_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.backup_actions_layout.addStretch()
+        self.compact_actions.addRow(self.selection_actions, self.backup_actions)
+        self.details_action = QAction("Show details…", self)
+        self.details_action.setShortcut("Ctrl+I")
+        self.details_action.triggered.connect(self._show_details)
+        self.details_controls = QWidget(self)
+        self.details_controls.setAccessibleName("Book actions")
+        self.details_controls.installEventFilter(self)
+        self.details_controls.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        details_layout = QHBoxLayout(self.details_controls)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        self.compact_open_action = QAction("Open audiobook", self)
+        self.compact_open_action.setShortcuts(QKeySequence.keyBindings(QKeySequence.StandardKey.Open))
+        self.compact_open_action.setToolTip(self.open_book_button.toolTip())
+        self.compact_open_action.triggered.connect(self._open_book)
+        self.details_button = QToolButton()
+        self.details_button.setDefaultAction(self.details_action)
+        self.details_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.compact_open_button = QToolButton()
+        self.compact_open_button.setDefaultAction(self.compact_open_action)
+        self.compact_open_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.book_actions_menu = QMenu(self.details_button)
+        self.book_actions_menu.addAction(self.compact_open_action)
+        self._book_actions_split = False
+        self._book_actions_primary_width = self.details_button.sizeHint().width()
+        details_layout.addStretch()
+        details_layout.addWidget(self.details_button)
+        details_layout.addWidget(self.compact_open_button)
+        for button in (self.details_button, self.compact_open_button):
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        box.addLayout(self.actions_layout)
+        self._arrange_controls()
+
+    def wide_requirement(self, include_metrics=True):
+        """Budget in logical pixels, using current fonts and real control hints."""
+        fm = self.fontMetrics()
+        progress = max(fm.horizontalAdvance("Downloading"), fm.horizontalAdvance("12/120 · failed")) + 70
+        widths = self.saved_column_widths()
+        progress = max(progress, widths[1])
+        tree = fm.averageCharWidth() * 30 + progress + 80
+        if include_metrics:
+            tree += sum(widths[2:])
+        details = max(260, fm.averageCharWidth() * 24)
+        toolbar = (
+            sum(w.sizeHint().width() for w in (self.load_button, self.select_visible, self.select_none))
+            + fm.averageCharWidth() * 25
+            + 60
+        )
+        return max(tree + details + 50, toolbar)
+
+    def _column_resized(self, column, _old_size, new_size):
+        if column == 1 and self.compact:
+            self._compact_progress_width = new_size
+        if column:
+            self._layout_timer.start(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_timer.start(0)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(
+            self, "_layout_timer"
+        ):
+            # Refresh the stored menu-free width for a changed font/style.
+            self._book_actions_primary_width = self.details_button.sizeHint().width()
+            self._layout_timer.start(0)
+
+    def _adapt_layout(self):
+        # Keep room for a nested row's branch, checkbox, cover, and readable title.
+        title_width = (
+            2 * self.table.indentation()
+            + self.table.iconSize().width()
+            + self.table.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth)
+            + self.fontMetrics().horizontalAdvance("Audiobook title")
+            + 24
+        )
+        progress_width = max(150, self.fontMetrics().horizontalAdvance("12/120 · failed") + 49)
+        band = self.fontMetrics().horizontalAdvance("MM")
+        metrics_hidden = self.width() < self.wide_requirement() + (band if self.metrics_hidden else 0)
+        compact = self.width() < self.wide_requirement(False) + (band if self.compact else 0)
+        metrics_hidden = metrics_hidden or compact
+        if metrics_hidden != self.metrics_hidden:
+            if metrics_hidden:
+                self._wide_widths = [self.table.columnWidth(i) for i in range(4)]
+            self.metrics_hidden = metrics_hidden
+            for column in (2, 3):
+                self.table.setColumnHidden(column, metrics_hidden)
+        if compact != self.compact:
+            if compact:
+                # Metrics may already be hidden; never save their zero widths.
+                for column in (0, 1):
+                    self._wide_widths[column] = self.table.columnWidth(column)
+            self.compact = compact
+            if not compact:
+                self.table.setColumnWidth(1, self._wide_widths[1])
+                self.library_splitter.setSizes(self._wide_splitter)
+            self._arrange_controls()
+            self.compact_changed.emit(compact)
+        self._sync_sidebar()
+        self.table.setMinimumWidth(
+            title_width
+            + progress_width
+            + 2 * self.table.frameWidth()
+            + self.table.verticalScrollBar().sizeHint().width()
+            if self.compact
+            else 0
+        )
+        if self.compact:
+            # Reserve the counter, a short progress bar, and layout spacing;
+            # let the stretching title column use the remaining room.
+            width = self._compact_progress_width
+            if width is None:
+                width = progress_width
+            width = min(
+                width,
+                max(self.table.header().minimumSectionSize(), self.table.viewport().width() - title_width),
+            )
+            if self.table.columnWidth(1) != width:
+                with QSignalBlocker(self.table.header()):
+                    self.table.setColumnWidth(1, width)
+        self._sync_book_actions()
+
+    def _sync_sidebar(self):
+        focus = QApplication.focusWidget()
+        focused = focus is self.sidebar or (focus is not None and self.sidebar.isAncestorOf(focus))
+        was_hidden = self.sidebar.isHidden()
+        self.sidebar.setVisible(not self.compact)
+        if self.compact and focused:
+            # Native styles may focus the scroll area automatically. Focus must
+            # not pin the inspector open and squeeze the library to nothing.
+            target = self.details_button if self.details_button.isEnabled() else self.table
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
+        if was_hidden and not self.compact:
+            self.library_splitter.setSizes(self._wide_splitter)
+
+    def _arrange_controls(self):
+        # Reuse the same controls; Qt wraps compact toolbar rows to fit.
+        while self.toolbar.rowCount():
+            self.toolbar.takeRow(0)
+        while self.toolbar_fields_layout.count():
+            self.toolbar_fields_layout.takeAt(0)
+        while self.actions_layout.count():
+            self.actions_layout.takeAt(0)
+        for column in range(6):
+            self.actions_layout.setColumnStretch(column, 0)
+        if self.compact:
+            self.toolbar.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            self.toolbar.addRow(self.search)
+            self.toolbar_fields_layout.addStretch()
+            self.toolbar_fields_layout.addWidget(self.select_visible)
+            self.toolbar_fields_layout.addWidget(self.select_none)
+            self.toolbar.addRow(self.load_button, self.toolbar_fields)
+            self.actions_layout.addWidget(self.selection_count, 0, 0)
+            self.actions_layout.addWidget(self.cover_notice, 0, 1)
+            self.actions_layout.addWidget(self.details_controls, 0, 3, 1, 2)
+            self.selection_actions_layout.addWidget(self.verify_button)
+            self.selection_actions_layout.addWidget(self.delete_button)
+            self.backup_actions_layout.addWidget(self.backup_button)
+            self.selection_actions.show()
+            self.backup_actions.show()
+            self.actions_layout.addLayout(self.compact_actions, 1, 0, 1, 5)
+            self.actions_layout.setColumnStretch(3, 1)
+        else:
+            self.toolbar.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+            self.toolbar_fields_layout.addWidget(self.search, 1)
+            self.toolbar_fields_layout.addWidget(self.select_visible)
+            self.toolbar_fields_layout.addWidget(self.select_none)
+            self.toolbar.addRow(self.load_button, self.toolbar_fields)
+            for column, widget in enumerate(
+                (
+                    self.selection_count,
+                    self.cover_notice,
+                    self.verify_button,
+                    self.delete_button,
+                    self.backup_button,
+                )
+            ):
+                self.actions_layout.addWidget(widget, 0, column + (1 if column >= 2 else 0))
+            self.selection_actions.hide()
+            self.backup_actions.hide()
+            self.actions_layout.setColumnStretch(2, 1)
+        if not self.compact and (self.details_button.hasFocus() or self.compact_open_button.hasFocus()):
+            self.table.setFocus()
+        self.details_controls.setVisible(self.compact)
+        order = [
+            self.search,
+            self.load_button,
+            self.select_visible,
+            self.select_none,
+            self.table,
+            self.details_button,
+            self.compact_open_button,
             self.verify_button,
             self.delete_button,
+            self.backup_button,
+        ]
+        for first, second in pairwise(order):
+            QWidget.setTabOrder(first, second)
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "details_controls", None) and event.type() == QEvent.Type.Resize:
+            # The grid can change this allocation without resizing the window.
+            self._layout_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def _sync_book_actions(self):
+        # Leave enough space for both complete buttons; otherwise use the same
+        # native split-button pattern as Back up selected.
+        layout = self.details_controls.layout()
+        assert layout is not None
+        margins = layout.contentsMargins()
+        spacing = max(0, layout.spacing())
+        # Use the widget's complete Qt size hint, including native padding.
+        # Keep the separate-button width stable while its menu is attached.
+        if not self._book_actions_split:
+            self._book_actions_primary_width = self.details_button.sizeHint().width()
+        primary_width = self._book_actions_primary_width
+        required = (
+            primary_width
+            + self.compact_open_button.sizeHint().width()
+            + spacing
+            + margins.left()
+            + margins.right()
+        )
+        split = self.details_controls.contentsRect().width() < required
+        if split != self._book_actions_split:
+            if split and self.compact_open_button.hasFocus():
+                self.details_button.setFocus()
+            self._book_actions_split = split
+            # Qt accepts a null menu; PySide's annotation omits that case.
+            self.details_button.setMenu(self.book_actions_menu if split else None)  # type: ignore[arg-type]
+            self.details_button.setPopupMode(
+                QToolButton.ToolButtonPopupMode.MenuButtonPopup
+                if split
+                else QToolButton.ToolButtonPopupMode.DelayedPopup
+            )
+        self.compact_open_button.setVisible(not split)
+
+    def saved_column_widths(self):
+        if self.compact:
+            return list(self._wide_widths)
+        return [
+            self.table.columnWidth(i) if i < 2 or not self.metrics_hidden else self._wide_widths[i]
+            for i in range(4)
+        ]
+
+    def _remember_splitter(self, *_):
+        # splitterMoved is a user drag; automatic resize must not replace wide proportions.
+        if not self.compact:
+            self._wide_splitter = self.library_splitter.sizes()
+
+    def saved_splitter_sizes(self):
+        return list(self._wide_splitter) if self.compact else self.library_splitter.sizes()
+
+    def restore_splitter_sizes(self, sizes):
+        if (
+            isinstance(sizes, list)
+            and len(sizes) == 2
+            and all(type(size) is int and 1 <= size <= 10000 for size in sizes)
         ):
-            actions.addWidget(button)
-        actions.addWidget(self.backup_button)
-        box.addLayout(actions)
+            self._wide_splitter = list(sizes)
+            if not self.compact:
+                self.library_splitter.setSizes(sizes)
+
+    def restore_column_widths(self, widths):
+        for column, width in enumerate(widths):
+            if type(width) is int and 24 <= width <= 3000:
+                self._wide_widths[column] = width
+                # Qt remembers resized hidden sections for their next show.
+                # Only progress has a separate compact-mode width.
+                if column and (not self.compact or column >= 2):
+                    self.table.setColumnWidth(column, width)
+        self._layout_timer.start(0)
+
+    def _show_details(self):
+        book_id = self._highlighted_id()
+        if not book_id:
+            return
+        if self._details_dialog is None:
+            dialog = self._details_dialog = QDialog(self)
+            dialog.setModal(False)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_WindowPropagation)
+            layout = QVBoxLayout(dialog)
+            self.dialog_panel = MetadataPanel()
+            layout.addWidget(self.dialog_panel)
+            self.dialog_open = QPushButton("Open audiobook")
+            self.dialog_open.clicked.connect(lambda: self._open_book_id(self._dialog_book_id))
+            layout.addWidget(self.dialog_open)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            buttons.rejected.connect(dialog.reject)
+            layout.addWidget(buttons)
+            dialog.finished.connect(self._details_closed)
+            dialog.resize(480, 560)
+        self._dialog_book_id = book_id
+        self._dialog_root = self.controller.root
+        self._dialog_cached = None
+        self._dialog_rendered = None
+        self.controller.prioritize_details(book_id)
+        self._render_dialog_details()
+        available = self.screen().availableGeometry()
+        self._details_dialog.resize(
+            min(self._details_dialog.width(), max(1, available.width() - 40)),
+            min(self._details_dialog.height(), max(1, available.height() - 60)),
+        )
+        self._details_dialog.show()
+        self._details_dialog.raise_()
+        self._details_dialog.activateWindow()
+
+    def _details_closed(self, result):
+        target = self.details_button if self.compact else self.table
+        target.setFocus()
+
+    def _render_dialog_details(self):
+        if self._details_dialog is None or self._dialog_book_id is None:
+            return
+        if self._dialog_root != self.controller.root:
+            self._details_dialog.reject()
+            return
+        state = self.controller.snapshot()
+        entry = next((entry for entry in state.entries if entry.id == self._dialog_book_id), None)
+        self._details_dialog.setWindowTitle(entry.title if entry else "Book details")
+        self._render_details(self.dialog_panel, self._dialog_book_id)
+        self.dialog_open.setEnabled(
+            self.download_root() == self.controller.root
+            and any(row.entry.id == self._dialog_book_id and row.audiobook for row in state.local_backups)
+        )
 
     def download_root(self) -> Path:
         return self.settings_dialog.applied.root
@@ -310,9 +662,11 @@ class LibraryPane(QWidget):
             self._show_error(error)
 
     def _open_book(self):
-        book_id = self._highlighted_id()
+        self._open_book_id(self._highlighted_id())
+
+    def _open_book_id(self, book_id):
         row = next((row for row in self.controller.snapshot().local_backups if row.entry.id == book_id), None)
-        if row and row.audiobook:
+        if self.download_root() == self.controller.root and row and row.audiobook:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(row.audiobook)))
 
     def _verify_checked(self):
@@ -372,6 +726,10 @@ class LibraryPane(QWidget):
             root_matches
             and any(row.entry.id == self._highlighted_id() and row.audiobook for row in state.local_backups)
         )
+        self.compact_open_action.setEnabled(self.open_book_button.isEnabled())
+        self._sync_book_actions()
+        self.details_action.setEnabled(bool(self._highlighted_id()))
+        self.details_button.setEnabled(self.details_action.isEnabled())
         self.verify_button.setEnabled(idle and any(row.manifest and row.audiobook for row in rows))
         ids = self._backup_ids()
         offline = {row.entry.id for row in rows if row.run_id and row.offline}
@@ -691,13 +1049,23 @@ class LibraryPane(QWidget):
         self._render_details()
         self._update_file_actions()
 
-    def _render_details(self):
+    def _render_details(self, panel=None, book_id=None):
+        dialog = panel is not None
+        panel = panel if dialog else self.details_panel
         state = self.controller.snapshot()
-        book_id = self._highlighted_id()
+        book_id = book_id if dialog else self._highlighted_id()
         entry = next((e for e in state.entries if e.id == book_id), None)
         book = state.detail_book if state.detail_id == book_id else None
         cover = state.detail_cover if book else b""
         error = state.detail_error if state.detail_id == book_id else ""
+        if dialog:
+            cached = self.controller.cached_details(book_id)
+            if cached is not None:
+                self._dialog_cached = cached
+            elif book is not None:
+                self._dialog_cached = (book, cover, error)
+            if self._dialog_cached is not None:
+                book, cover, error = self._dialog_cached
         local = next((row for row in state.local_backups if row.entry.id == book_id), None)
         size = local.size_bytes if local else None
         duration = (
@@ -716,11 +1084,12 @@ class LibraryPane(QWidget):
             state.preview_scanning,
             state.authentication_failure,
         )
-        if key == self._detail_rendered:
+        cache_key = "_dialog_rendered" if dialog else "_detail_rendered"
+        if key == getattr(self, cache_key):
             return
-        self._detail_rendered = key
+        setattr(self, cache_key, key)
         if entry is None:
-            self.details_panel.show_metadata(
+            panel.show_metadata(
                 "Book details", [], "", [], [], b"", "Highlight a book to view its information."
             )
             return
@@ -761,7 +1130,7 @@ class LibraryPane(QWidget):
                 if self._token_valid
                 else "Set your session cookie in Backup Settings, then refresh the library to load details."
             )
-        self.details_panel.show_metadata(
+        panel.show_metadata(
             book.title if book else entry.title,
             information,
             description,
@@ -881,6 +1250,7 @@ class LibraryPane(QWidget):
         for widget in (self.table, self.search, self.select_visible, self.select_none):
             widget.setEnabled(True)
         self.selection_note.setText("Selection edits apply to the next action." if state.busy else "")
+        self.selection_note.setVisible(state.busy)
         self.load_button.setEnabled(not state.busy and self._token_valid)
         if state.entries != self._last_entries:
             self._last_entries = state.entries
@@ -920,6 +1290,8 @@ class LibraryPane(QWidget):
                 widgets, indicators, group_progress(rows), running=bool(active_ids.intersection(members))
             )
         self._render_details()
+        if self._details_dialog is not None and self._details_dialog.isVisible():
+            self._render_dialog_details()
         if allow_details:
             self._maybe_load_details()
             if not state.busy or state.phase in ("backing up", "resuming"):

@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
-    QGridLayout,
     QLineEdit,
     QFileDialog,
     QPushButton,
@@ -39,10 +38,16 @@ class UtilityWindow(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_WindowPropagation)
         self.opened = False
 
     def present(self):
         self.opened = True
+        available = self.screen().availableGeometry()
+        self.resize(
+            min(self.width(), max(1, available.width() - 40)),
+            min(self.height(), max(1, available.height() - 60)),
+        )
         self.show()
         self.raise_()
         self.activateWindow()
@@ -127,9 +132,16 @@ class BackupSettingsWindow(UtilityWindow):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(16)
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        self.scroll_area.setWidget(body)
+        layout.addWidget(self.scroll_area, 1)
         library = QGroupBox("Library")
-        form = QGridLayout(library)
-        form.setColumnStretch(1, 1)
+        form = QFormLayout(library)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self.token = QLineEdit()
         self.token.setEchoMode(QLineEdit.EchoMode.Password)
         self.token.setPlaceholderText("Paste session cookie")
@@ -145,26 +157,19 @@ class BackupSettingsWindow(UtilityWindow):
         self.pick_root = QPushButton("Choose…")
         self.pick_root.clicked.connect(self._pick_root)
         self.root_error = self._error_label()
-        for row, caption, control in (
-            (0, "Session cookie", self.token),
-            (3, "Backup folder", self.root_edit),
-        ):
-            label = QLabel(caption)
-            label.setBuddy(control)
-            form.addWidget(
-                label, row, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
-            form.addWidget(control, row, 1)
-        form.addWidget(self.token_status, 1, 1, 1, 2)
+        form.addRow("Session cookie", self.token)
+        form.addRow("", self.token_status)
+        form.addRow("", self.token_error)
         self.guide_button = QPushButton("How to connect…")
         self.guide_button.clicked.connect(self.setup_requested.emit)
-        form.addWidget(self.guide_button, 0, 2)
-        form.addWidget(self.token_error, 2, 1, 1, 2)
-        form.addWidget(self.pick_root, 3, 2)
-        form.addWidget(self.root_error, 4, 1, 1, 2)
-        layout.addWidget(library)
+        form.addRow(self.guide_button)
+        form.addRow("Backup folder", self.root_edit)
+        form.addRow(self.pick_root)
+        form.addRow("", self.root_error)
+        body_layout.addWidget(library)
         options = QGroupBox("Backup options")
         options_form = QFormLayout(options)
+        options_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         options_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
         self.include_cover = QCheckBox()
         self.include_cover.setAccessibleName("Include cover art")
@@ -185,8 +190,8 @@ class BackupSettingsWindow(UtilityWindow):
         options_form.addRow("Include cover art", self.include_cover)
         options_form.addRow("Request interval", self.interval)
         options_form.addRow("Download limit", self.rate)
-        layout.addWidget(options)
-        layout.addStretch()
+        body_layout.addWidget(options)
+        body_layout.addStretch()
         self.save_error = self._error_label()
         layout.addWidget(self.save_error)
         self.buttons = QDialogButtonBox(
@@ -205,8 +210,7 @@ class BackupSettingsWindow(UtilityWindow):
         self.rate.valueChanged.connect(self._update_apply)
         self._update_apply()
         self._validate_token()
-        self.setMinimumWidth(650)
-        self.resize(780, 370)
+        self.resize(600, 520)
 
     @staticmethod
     def _error_label():

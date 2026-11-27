@@ -66,6 +66,11 @@ class FakeController:
         self.calls.append(("cached details", (book_id,)))
         return False
 
+    def cached_details(self, book_id):
+        if self.state.detail_id == book_id and self.state.detail_book is not None:
+            return self.state.detail_book, self.state.detail_cover, self.state.detail_error
+        return None
+
     def prioritize_details(self, book_id):
         if self.state.busy:
             self.calls.append(("cached details", (book_id,)))
@@ -103,6 +108,478 @@ class FakeController:
 
 @unittest.skipUnless(QT_AVAILABLE, "Install the optional gui extra to run Qt tests")
 class GuiTests(unittest.TestCase):
+    def settle_layout(self):
+        for _ in range(5):
+            self.app.processEvents()
+
+    def test_adaptive_layout_preserves_tree_checks_rows_and_wide_sizes(self):
+        from PySide6.QtWidgets import QStyleOptionViewItem
+
+        self.window.show()
+        pane = self.window.library
+        pane.table.setFocus()
+        self.settle_layout()
+        pane.table.setColumnWidth(1, 230)
+        pane.library_splitter.setSizes([800, 330])
+        pane.library_splitter.splitterMoved.emit(800, 1)
+        wide_sizes = pane.library_splitter.sizes()
+        item = pane._book_items["a"]
+        pane.table.setCurrentItem(item)
+        item.setCheckState(0, Qt.CheckState.Checked)
+        pane.search.setText("Alpha")
+        tree = pane.table
+        self.controller.calls.clear()
+        self.controller.state = replace(
+            self.controller.state,
+            busy=True,
+            phase="backing up",
+            book_progress=(BookProgress("a", 3, 8, "running", "Downloading", ("download",)),),
+        )
+        self.window._poll()
+        self.window.resize(640, 520)
+        self.settle_layout()
+        self.assertTrue(pane.compact)
+        self.assertFalse(pane.sidebar.isVisible())
+        self.assertTrue(pane.details_button.isVisible())
+        self.assertTrue(tree.isColumnHidden(2))
+        self.assertTrue(tree.isColumnHidden(3))
+        self.assertIs(tree.currentItem(), item)
+        self.assertEqual(item.checkState(0), Qt.CheckState.Checked)
+        self.assertEqual(pane.search.text(), "Alpha")
+        self.assertEqual(pane.saved_column_widths()[1], 230)
+        self.assertEqual(pane.saved_splitter_sizes(), wide_sizes)
+        row_height = tree.visualItemRect(item).height()
+        cell = tree.itemWidget(item, 1)
+        self.assertGreaterEqual(row_height, cell.minimumSizeHint().height())
+        self.assertTrue(pane._step_widgets["a"][0].isVisible())
+        option = QStyleOptionViewItem()
+        option.initFrom(tree)
+        index = tree.indexFromItem(item)
+        self.assertGreaterEqual(row_height, tree.itemDelegateForColumn(0).sizeHint(option, index).height())
+        self.assertTrue(self.window.cancel_button.isVisible())
+        self.assertLessEqual(
+            self.window.cancel_button.mapTo(self.window, self.window.cancel_button.rect().bottomRight()).y(),
+            self.window.height(),
+        )
+        self.window.resize(1400, 760)
+        self.settle_layout()
+        self.assertFalse(pane.compact)
+        self.assertIs(pane.table, tree)
+        self.assertEqual(tree.columnWidth(1), 230)
+        self.assertFalse(tree.isColumnHidden(2))
+        self.assertTrue(pane.sidebar.isVisible())
+        self.assertIs(tree.currentItem(), item)
+        self.assertFalse(any(call[0] == "library" for call in self.controller.calls))
+
+    def test_metrics_hide_before_inline_details_and_restore_without_losing_widths(self):
+        pane = self.window.library
+        self.window.show()
+        pane.search.setFocus()
+        self.settle_layout()
+        pane.table.setColumnWidth(2, 115)
+        pane.table.setColumnWidth(3, 125)
+        # Intermediate width fits the inspector once the secondary columns are removed.
+        margin = self.window.width() - pane.width()
+        full = pane.wide_requirement()
+        reduced = pane.wide_requirement(False)
+        self.window.resize((full + reduced) // 2 + margin, 740)
+        self.settle_layout()
+        self.assertTrue(pane.metrics_hidden)
+        self.assertFalse(pane.compact)
+        self.assertTrue(pane.sidebar.isVisible())
+        self.assertTrue(pane.table.isColumnHidden(2))
+        self.assertTrue(pane.table.isColumnHidden(3))
+        self.assertEqual(pane.saved_column_widths()[2:], [115, 125])
+        self.window.resize(reduced - 50 + margin, 640)
+        self.settle_layout()
+        self.assertTrue(pane.compact)
+        self.assertFalse(pane.sidebar.isVisible())
+        self.assertEqual(pane.saved_column_widths()[2:], [115, 125])
+        self.window.resize(full + 100 + margin, 740)
+        self.settle_layout()
+        self.assertFalse(pane.metrics_hidden)
+        self.assertFalse(pane.compact)
+        self.assertTrue(pane.sidebar.isVisible())
+        self.assertEqual([pane.table.columnWidth(i) for i in (2, 3)], [115, 125])
+
+    def test_resizing_columns_recalculates_layout_without_window_resize(self):
+        pane = self.window.library
+        self.window.show()
+        self.settle_layout()
+        original_width = self.window.width()
+        pane.table.setColumnWidth(2, 600)
+        pane.table.setColumnWidth(3, 600)
+        self.settle_layout()
+        self.assertEqual(self.window.width(), original_width)
+        self.assertTrue(pane.metrics_hidden)
+        self.assertFalse(pane.compact)
+        self.assertEqual(pane.saved_column_widths()[2:], [600, 600])
+        pane.table.setColumnWidth(1, 1000)
+        self.settle_layout()
+        self.assertTrue(pane.compact)
+        self.assertEqual(pane.saved_column_widths()[1], 1000)
+        pane.restore_column_widths([420, 180, 100, 100])
+        self.settle_layout()
+        self.assertFalse(pane.compact)
+        self.assertFalse(pane.metrics_hidden)
+
+    def test_compact_progress_width_keeps_user_adjustment_across_modes(self):
+        pane = self.window.library
+        self.window.show()
+        self.settle_layout()
+        wide_width = pane.table.columnWidth(1)
+        self.window.resize(640, 640)
+        self.settle_layout()
+        pane.table.setColumnWidth(1, 125)
+        self.settle_layout()
+        self.assertEqual(pane.table.columnWidth(1), 125)
+        self.window.resize(700, 640)
+        self.settle_layout()
+        self.assertEqual(pane.table.columnWidth(1), 125)
+        self.window.resize(1400, 760)
+        self.settle_layout()
+        self.assertEqual(pane.table.columnWidth(1), wide_width)
+        self.window.resize(640, 640)
+        self.settle_layout()
+        self.assertEqual(pane.table.columnWidth(1), 125)
+
+    def test_large_text_wraps_compact_toolbar_and_backup_actions(self):
+        from PySide6.QtGui import QFont
+
+        pane = self.window.library
+        self.window.show()
+        self.window.resize(640, 640)
+        self.settle_layout()
+        font = QFont(self.window.font())
+        font.setPointSize(16)
+        self.window.setFont(font)
+        pane.load_button.setText("Refresh library purchases")
+        pane.verify_button.setText("Verify backups")
+        self.window.resize(440, 640)
+        self.settle_layout()
+        self.assertEqual(self.window.width(), self.window.minimumSizeHint().width())
+        for first, second in (
+            (pane.load_button, pane.select_visible),
+            (pane.delete_button, pane.backup_button),
+        ):
+            first_bottom = first.mapTo(pane, first.rect().bottomLeft()).y()
+            second_top = second.mapTo(pane, second.rect().topLeft()).y()
+            self.assertGreater(second_top, first_bottom)
+
+    def test_idle_progress_hides_but_active_and_finished_summaries_remain(self):
+        self.window.show()
+        self.window._poll()
+        self.assertFalse(self.window.progress.isVisible())
+        self.assertFalse(self.window.progress_label.isVisible())
+        self.assertFalse(self.window.cancel_button.isVisible())
+        self.controller.state = replace(self.controller.state, busy=True, phase="loading library")
+        self.window._poll()
+        self.assertTrue(self.window.progress.isVisible())
+        self.assertTrue(self.window.progress_label.isVisible())
+        self.assertTrue(self.window.cancel_button.isVisible())
+        self.controller.state = replace(
+            self.controller.state,
+            busy=False,
+            phase="cancelled",
+            book_progress=(BookProgress("a", 3, 8, "cancelled", "Cancelled", ("download",)),),
+        )
+        self.window._poll()
+        self.assertTrue(self.window.progress_label.isVisible())
+        self.assertIn("Cancelled", self.window.progress_label.text())
+        self.assertFalse(self.window.cancel_button.isVisible())
+
+    def test_compact_minimum_width_reserves_title_space_even_when_progress_grows(self):
+        pane = self.window.library
+        self.window.show()
+        self.window.resize(300, 700)
+        self.settle_layout()
+        self.assertGreater(self.window.width(), 300)
+        title_width = pane.table.columnWidth(0)
+        self.assertGreater(title_width, 180)
+        pane.table.setColumnWidth(1, 1000)
+        self.settle_layout()
+        self.assertGreater(pane.table.columnWidth(0), 180)
+        self.assertLess(pane.table.columnWidth(1), 1000)
+
+    def test_title_delegate_clips_native_decorations_to_cell(self):
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
+        from PySide6.QtWidgets import QStyleOptionViewItem
+
+        pane = self.window.library
+        item = pane._book_items["a"]
+        cover = QPixmap(36, 36)
+        cover.fill(Qt.GlobalColor.red)
+        item.setIcon(0, QIcon(cover))
+        option = QStyleOptionViewItem()
+        option.initFrom(pane.table)
+        option.widget = pane.table
+        option.rect = QRect(0, 0, 20, 80)
+        canvas = QImage(120, 80, QImage.Format.Format_ARGB32)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        try:
+            pane.table.itemDelegateForColumn(0).paint(painter, option, pane.table.indexFromItem(item))
+        finally:
+            painter.end()
+        self.assertTrue(
+            all(
+                canvas.pixelColor(x, y).alpha() == 0
+                for x in range(20, canvas.width())
+                for y in range(canvas.height())
+            )
+        )
+
+    def test_compact_book_actions_split_only_when_both_buttons_cannot_fit(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import QToolButton
+
+        pane = self.window.library
+        self.controller.state = replace(
+            self.controller.state,
+            local_backups=(
+                LocalBackup(self.controller.state.entries[0], audiobook=Path("/synthetic/alpha.m4b")),
+            ),
+        )
+        self.window._poll()
+        pane.table.setCurrentItem(pane._book_items["a"])
+        self.window.show()
+        pane.search.setFocus()
+        self.window.resize(640, 640)
+        self.settle_layout()
+        self.assertTrue(pane.compact_open_button.isVisible())
+        self.assertTrue(pane.compact_open_button.isEnabled())
+        for button in (pane.compact_open_button, pane.details_button):
+            self.assertGreaterEqual(button.width(), button.sizeHint().width())
+            self.assertLessEqual(button.geometry().right(), pane.details_controls.width())
+        self.assertEqual(pane.compact_open_button.y(), pane.details_button.y())
+        self.assertLess(pane.details_button.x(), pane.compact_open_button.x())
+        with patch("soundbooth_backup.gui_library.QDesktopServices.openUrl") as opened:
+            pane.compact_open_button.click()
+            opened.assert_called_once_with(QUrl.fromLocalFile("/synthetic/alpha.m4b"))
+        pane.table.setCurrentItem(pane._book_items["b"])
+        self.assertFalse(pane.compact_open_button.isEnabled())
+        self.window.resize(320, 640)
+        self.settle_layout()
+        self.assertEqual(self.window.width(), self.window.minimumSizeHint().width())
+        pane.selection_count.setMinimumWidth(240)
+        self.settle_layout()
+        self.assertFalse(pane.compact_open_button.isVisible())
+        self.assertTrue(pane.details_button.isVisible())
+        self.assertEqual(pane.details_button.popupMode(), QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.assertEqual(pane.details_button.menu().actions(), [pane.compact_open_action])
+        self.assertFalse(pane.compact_open_action.isEnabled())
+        pane.details_button.click()
+        self.assertTrue(pane._details_dialog.isVisible())
+        pane._details_dialog.reject()
+        pane.table.setCurrentItem(pane._book_items["a"])
+        with patch("soundbooth_backup.gui_library.QDesktopServices.openUrl") as opened:
+            pane.details_button.menu().actions()[0].trigger()
+            opened.assert_called_once_with(QUrl.fromLocalFile("/synthetic/alpha.m4b"))
+        pane.selection_count.setMinimumWidth(0)
+        self.window.resize(640, 640)
+        self.settle_layout()
+        self.assertTrue(pane.compact_open_button.isVisible())
+        self.assertIsNone(pane.details_button.menu())
+        self.window.resize(1400, 760)
+        self.settle_layout()
+        self.assertFalse(pane.compact_open_button.isVisible())
+        self.assertTrue(pane.open_book_button.isVisible())
+
+    def test_book_action_labels_keep_qt_size_hint_across_widths_and_fonts(self):
+        from PySide6.QtGui import QFont
+
+        pane = self.window.library
+        self.window.show()
+        pane.search.setFocus()
+        for points in (13, 16):
+            font = QFont(self.window.font())
+            font.setPointSize(points)
+            self.window.setFont(font)
+            for width in range(420, 841, 20):
+                self.window.resize(width, 720)
+                self.settle_layout()
+                for button in (pane.details_button, pane.compact_open_button):
+                    if button.isVisible():
+                        self.assertGreaterEqual(
+                            button.width(), button.sizeHint().width(), (points, width, button.text())
+                        )
+                        self.assertGreaterEqual(button.x(), 0)
+                        self.assertLessEqual(
+                            button.geometry().right(),
+                            pane.details_controls.width(),
+                            (points, width, button.text()),
+                        )
+
+    def test_book_actions_collapse_when_grid_allocation_changes_without_window_resize(self):
+        from PySide6.QtWidgets import QToolButton
+
+        pane = self.window.library
+        self.window.show()
+        pane.search.setFocus()
+        self.window.resize(640, 640)
+        self.settle_layout()
+        self.assertTrue(pane.compact_open_button.isVisible())
+        original_width = self.window.width()
+        # Simulate native style metrics or another control taking more grid space.
+        pane.selection_count.setMinimumWidth(450)
+        self.settle_layout()
+        self.assertEqual(self.window.width(), original_width)
+        self.assertFalse(pane.compact_open_button.isVisible())
+        self.assertEqual(pane.details_button.popupMode(), QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.assertLessEqual(pane.details_button.geometry().right(), pane.details_controls.width())
+        pane.selection_count.setMinimumWidth(0)
+        self.settle_layout()
+        self.assertTrue(pane.compact_open_button.isVisible())
+
+    def test_compact_details_remain_pinned_and_open_the_displayed_book(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtTest import QTest
+
+        pane = self.window.library
+        book = Book(
+            id="a",
+            title="Synthetic Alpha",
+            chapters=(Chapter(id="synthetic-chapter", title="Start", duration_seconds=60),),
+        )
+        self.controller.state = replace(
+            self.controller.state,
+            detail_id="a",
+            detail_book=book,
+            local_backups=(
+                LocalBackup(self.controller.state.entries[0], audiobook=Path("/synthetic/alpha.m4b")),
+            ),
+        )
+        pane.table.setCurrentItem(pane._book_items["a"])
+        self.window.show()
+        pane.table.setFocus()
+        self.window.resize(760, 640)
+        self.settle_layout()
+        pane.details_button.click()
+        self.settle_layout()
+        dialog = pane._details_dialog
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(dialog.isModal())
+        self.assertEqual(pane.dialog_panel.heading.text(), "Synthetic Alpha")
+        pane.table.setCurrentItem(pane._book_items["b"])
+        self.controller.state = replace(self.controller.state, detail_id="b", detail_book=None)
+        self.window._poll()
+        self.assertEqual(pane.dialog_panel.heading.text(), "Synthetic Alpha")
+        with patch("soundbooth_backup.gui_library.QDesktopServices.openUrl") as opened:
+            pane.dialog_open.click()
+            opened.assert_called_once_with(QUrl.fromLocalFile("/synthetic/alpha.m4b"))
+        self.window.resize(1400, 760)
+        self.settle_layout()
+        self.assertTrue(dialog.isVisible())
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        self.settle_layout()
+        self.assertFalse(dialog.isVisible())
+        self.assertFalse(any(name == "cancel" for name, _ in self.controller.calls))
+
+    def test_focused_inline_details_collapse_and_return_focus_to_library(self):
+        pane = self.window.library
+        self.window.show()
+        self.settle_layout()
+        pane.details_panel.heading.setFocus()
+        self.window.resize(760, 640)
+        self.settle_layout()
+        self.assertTrue(pane.compact)
+        self.assertFalse(pane.sidebar.isVisible())
+        self.assertIs(self.app.focusWidget(), pane.table)
+        self.assertGreater(pane.table.width(), pane.width() - 40)
+
+    def test_compact_inspector_focus_moves_to_explicit_details_control(self):
+        pane = self.window.library
+        self.window.show()
+        self.settle_layout()
+        pane.table.setCurrentItem(pane._book_items["a"])
+        pane.details_panel.heading.setFocus()
+        self.window.resize(640, 520)
+        self.settle_layout()
+        self.assertTrue(pane.compact)
+        self.assertFalse(pane.sidebar.isVisible())
+        self.assertIs(self.window.focusWidget(), pane.details_button)
+        self.assertIsNone(pane._details_dialog)
+
+    def test_large_font_chooses_compact_and_mode_boundary_has_hysteresis(self):
+        from PySide6.QtGui import QFont
+
+        pane = self.window.library
+        self.window.show()
+        pane.search.setFocus()
+        self.settle_layout()
+        font = QFont(pane.font())
+        font.setPointSize(16)
+        self.window.setFont(font)
+        self.window.resize(960, 720)
+        self.settle_layout()
+        self.assertTrue(pane.compact)
+        threshold = pane.wide_requirement(False)
+        # Evaluate with a known pane content width, independent of window margins.
+        with patch.object(type(pane), "width", return_value=threshold + 1):
+            pane._adapt_layout()
+        self.assertTrue(pane.compact)
+        with patch.object(
+            type(pane), "width", return_value=threshold + pane.fontMetrics().horizontalAdvance("MMM")
+        ):
+            pane._adapt_layout()
+        self.assertFalse(pane.compact)
+
+    def test_compact_roundtrip_keeps_scroll_and_restored_wide_preferences(self):
+        pane = self.window.library
+        self.controller.state = replace(
+            self.controller.state,
+            entries=tuple(
+                LibraryEntry(
+                    id=f"synthetic-{i}",
+                    title=f"Synthetic book {i}",
+                    author="Example",
+                    series="Synthetic series",
+                    season="Season 1",
+                    ordinal=str(i),
+                )
+                for i in range(40)
+            ),
+        )
+        self.window._poll()
+        self.window.show()
+        pane.search.setFocus()
+        self.settle_layout()
+        pane.table.setCurrentItem(pane._book_items["synthetic-25"])
+        pane.table.scrollToItem(pane._book_items["synthetic-25"])
+        self.settle_layout()
+        position = pane.table.verticalScrollBar().value()
+        self.window.resize(760, 640)
+        self.settle_layout()
+        self.assertEqual(pane.table.verticalScrollBar().value(), position)
+        pane.restore_column_widths([420, 250, 110, 120])
+        pane.restore_splitter_sizes([780, 320])
+        self.assertEqual(pane.saved_column_widths(), [420, 250, 110, 120])
+        self.assertEqual(pane.saved_splitter_sizes(), [780, 320])
+        self.window.resize(1500, 900)
+        self.settle_layout()
+        self.assertFalse(pane.compact)
+        self.assertEqual([pane.table.columnWidth(i) for i in (1, 2, 3)], [250, 110, 120])
+        sizes = pane.library_splitter.sizes()
+        self.assertAlmostEqual(sizes[0] / sizes[1], 780 / 320, delta=0.05)
+
+    def test_small_settings_scroll_and_keep_apply_controls_outside(self):
+        from PySide6.QtWidgets import QDialogButtonBox
+
+        dialog = self.window.library.settings_dialog
+        dialog.present()
+        dialog.resize(480, 360)
+        self.settle_layout()
+        self.assertEqual(dialog.width(), 480)
+        self.assertGreater(dialog.scroll_area.verticalScrollBar().maximum(), 0)
+        self.assertFalse(dialog.scroll_area.isAncestorOf(dialog.buttons))
+        apply_button = dialog.buttons.button(QDialogButtonBox.StandardButton.Apply)
+        self.assertTrue(apply_button.isVisible())
+        self.assertLess(apply_button.mapTo(dialog, apply_button.rect().bottomRight()).y(), dialog.height())
+        dialog.interval.setValue(7)
+        dialog.reject()
+        self.assertEqual(dialog.applied.interval, 1)
+
     def test_notices_menu_opens_searchable_offline_native_window(self):
         from PySide6.QtWidgets import QTableView, QPlainTextEdit
 
@@ -985,7 +1462,7 @@ class GuiTests(unittest.TestCase):
         count = pane.selection_count.mapTo(self.window, pane.selection_count.rect().center())
         verify = pane.verify_button.mapTo(self.window, pane.verify_button.rect().center())
         self.assertLess(abs(count.y() - verify.y()), 3)
-        self.assertLess(verify.x() - count.x(), 180)
+        self.assertLess(count.x(), verify.x())
         self.assertEqual(self.window.settings_action.text(), "Backup Settings…")
         self.assertEqual(pane._book_items["a"].text(3), "—")
         self.assertIn("available", pane._book_items["a"].toolTip(3))
@@ -1114,7 +1591,7 @@ class GuiTests(unittest.TestCase):
         self.window.library.table.setColumnWidth(1, 260)
         self.window._save_settings()
         self.assertEqual(preferences.schedule.call_args.args[1][1], 260)
-        self.assertEqual(len(preferences.schedule.call_args.args), 6)
+        self.assertEqual(len(preferences.schedule.call_args.args), 7)
 
     def test_pending_close_waits_for_idle_and_clears_token(self):
         self.window.library.token.setText("secret-to-clear")
@@ -1574,7 +2051,7 @@ class GuiTests(unittest.TestCase):
             ),
         )
         self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
-        self.window.resize(1050, 740)
+        self.window.resize(1400, 740)
         self.window.show()
         self.window._poll()
         self.app.processEvents()
@@ -1684,7 +2161,7 @@ class GuiTests(unittest.TestCase):
         with patch("soundbooth_backup.gui.create_preferences", return_value=None):
             self.assertEqual(launch(Path("/tmp/unused-gui-root"), external_cancel=stop), 0)
 
-    def test_refresh_beside_filter_and_every_column_can_resize(self):
+    def test_refresh_beside_filter_and_title_stretches_with_resizable_metrics(self):
         self.window.show()
         self.app.processEvents()
         pane = self.window.library
@@ -1694,7 +2171,8 @@ class GuiTests(unittest.TestCase):
         self.assertLess(button.x(), search.x())
         self.assertEqual(self.window.library.load_button.text(), "Refresh Library")
         header = self.window.library.table.header()
-        for col in range(self.window.library.table.columnCount()):
+        self.assertEqual(header.sectionResizeMode(0), header.ResizeMode.Stretch)
+        for col in range(1, self.window.library.table.columnCount()):
             self.assertEqual(header.sectionResizeMode(col), header.ResizeMode.Interactive)
             self.window.library.table.setColumnWidth(col, 110 + col * 10)
             self.assertEqual(self.window.library.table.columnWidth(col), 110 + col * 10)
@@ -1716,7 +2194,8 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(self.window.library.token.text(), token_fixture())
             self.assertFalse(self.window.library.settings_dialog.applied.include_cover)
             self.assertFalse(self.window.library.settings_dialog.include_cover.isChecked())
-            self.assertEqual(self.window.library.table.columnWidth(0), 40)
+            self.assertEqual(self.window.library._wide_widths[0], 40)
+            self.assertEqual(self.window.library.table.columnWidth(1), 160)
             self.window.library.root_edit.setText("/tmp/changed-downloads")
             self.window.library.settings_dialog.apply()
             self.window.close()

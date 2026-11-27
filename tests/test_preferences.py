@@ -45,7 +45,13 @@ class PreferencesTests(unittest.TestCase):
     def test_roundtrip_settings_excludes_token_and_unchanged_secret_is_not_written(self):
         self.assertEqual(self.store.load(), ({}, "saved-secret", PreferenceWarnings(credentials="")))
         self.assertEqual(
-            self.store.save("/my/books", [36, 400, 150, 90, 140], "saved-secret", include_cover=False),
+            self.store.save(
+                "/my/books",
+                [36, 400, 150, 90, 140],
+                "saved-secret",
+                include_cover=False,
+                splitter_sizes=[880, 320],
+            ),
             PreferenceWarnings(),
         )
         self.credentials.save.assert_not_called()
@@ -53,6 +59,7 @@ class PreferencesTests(unittest.TestCase):
         self.assertNotIn("secret", raw)
         self.assertEqual(self.store.load()[0]["download_root"], "/my/books")
         loaded = self.store.load()
+        self.assertEqual(loaded[0]["splitter_sizes"], [880, 320])
         self.assertEqual(loaded[0]["column_widths"], [36, 400, 150, 90, 140])
         self.assertEqual(loaded[1], "saved-secret")
         self.assertIs(loaded[0]["include_cover_art"], False)

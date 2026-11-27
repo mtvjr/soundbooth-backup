@@ -248,6 +248,15 @@ class DesktopController:
             self._detail_cache.move_to_end(book_id)
             return True
 
+    def cached_details(self, book_id: str):
+        """Read immutable cached details without changing selection or starting work."""
+        with self._lock:
+            cached = self._detail_cache.get(book_id)
+            error = self._preview_errors.get(book_id, "")
+            if cached is None:
+                return (None, b"", error) if error else None
+            return (*cached, error)
+
     def prioritize_details(self, book_id: str):
         with self._lock:
             if book_id != self._preview_selected:

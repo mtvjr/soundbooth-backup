@@ -23,6 +23,24 @@ from soundbooth_backup.inventory import LocalBackup
 
 
 class DesktopTests(unittest.TestCase):
+    def test_cached_details_does_not_change_highlight_or_start_work(self):
+        book = Book(
+            id="a",
+            title="Synthetic book",
+            chapters=(Chapter(id="chapter-a", title="Start", duration_seconds=60),),
+        )
+        self.controller._detail_cache["a"] = (book, b"synthetic-cover")
+        self.controller._preview_errors["b"] = "Synthetic unavailable details"
+        before = self.controller.snapshot()
+        with patch.object(self.controller, "prioritize_details") as prioritize:
+            self.assertEqual(self.controller.cached_details("a"), (book, b"synthetic-cover", ""))
+            self.assertEqual(
+                self.controller.cached_details("b"), (None, b"", "Synthetic unavailable details")
+            )
+            self.assertIsNone(self.controller.cached_details("missing"))
+            prioritize.assert_not_called()
+        self.assertEqual(self.controller.snapshot(), before)
+
     def test_failed_refresh_retains_catalog_and_inventory(self):
         from soundbooth_backup.errors import AuthenticationRequired
 

@@ -79,6 +79,7 @@ class PreferencesStore:
             return {}
         return {
             "download_root": settings.value("download_root", "", type=str),
+            "splitter_sizes": [int(size) for size in settings.value("splitter_sizes", [], type=list)],
             "column_widths": [int(width) for width in settings.value("column_widths", [], type=list)],
             "window_geometry": settings.value("window_geometry", {}),
             "include_cover_art": settings.value("include_cover_art", True, type=bool),
@@ -107,6 +108,7 @@ class PreferencesStore:
         windows: dict | None = None,
         include_cover: bool = True,
         group_expansion: list | None = None,
+        splitter_sizes: list[int] | None = None,
         *,
         clear_token: bool = False,
     ) -> PreferenceWarnings:
@@ -119,6 +121,7 @@ class PreferencesStore:
             settings = self._settings()
             settings.setValue("download_root", root)
             settings.setValue("column_widths", widths)
+            settings.setValue("splitter_sizes", splitter_sizes or [])
             settings.setValue("window_geometry", windows or {})
             settings.setValue("include_cover_art", include_cover)
             settings.setValue("group_expansion", json.dumps(group_expansion or [], ensure_ascii=False))
@@ -146,11 +149,15 @@ class PreferencesSession:
         self.store = store
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="desktop-preferences")
         self.restore: Future[tuple[dict, str, PreferenceWarnings]] | None = self.executor.submit(store.load)
-        self.pending: tuple[str, list[int], str | None, dict | None, bool, list | None] | None = None
+        self.pending: (
+            tuple[str, list[int], str | None, dict | None, bool, list | None, list[int] | None] | None
+        ) = None
         self.active: Future[PreferenceWarnings] | None = None
 
-    def schedule(self, root, widths, token, windows=None, include_cover=True, group_expansion=None):
-        self.pending = (root, widths, token, windows, include_cover, group_expansion)
+    def schedule(
+        self, root, widths, token, windows=None, include_cover=True, group_expansion=None, splitter_sizes=None
+    ):
+        self.pending = (root, widths, token, windows, include_cover, group_expansion, splitter_sizes)
 
     def poll(self) -> PreferenceWarnings | None:
         warning = None

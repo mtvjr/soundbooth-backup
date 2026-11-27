@@ -16,7 +16,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
-    QHBoxLayout,
+    QGridLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -57,6 +57,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.resize(1280, 900)
         self._build()
+        self.library.compact_changed.connect(self._arrange_footer)
         self.settings_timer = QTimer(self)
         self.settings_timer.setSingleShot(True)
         self.settings_timer.setInterval(600)
@@ -68,6 +69,7 @@ class MainWindow(QMainWindow):
         self.library.settings_dialog.applied_changed.connect(self._settings_applied)
         self.library.group_expansion_changed.connect(lambda: self.settings_timer.start())
         self.library.table.header().sectionResized.connect(lambda: self.settings_timer.start())
+        self.library.library_splitter.splitterMoved.connect(lambda: self.settings_timer.start())
         self.timer = QTimer(self)
         self.timer.setInterval(200)
         self.timer.timeout.connect(self._poll)
@@ -106,6 +108,8 @@ class MainWindow(QMainWindow):
         self.refresh_action.triggered.connect(self.library.load_button.click)
         self.refresh_action.setEnabled(self.library.load_button.isEnabled())
         file_menu.addAction(self.refresh_action)
+        file_menu.addAction(self.library.details_action)
+        file_menu.addAction(self.library.compact_open_action)
         file_menu.addSeparator()
         file_menu.addAction(self.library.open_folder_action)
         file_menu.addAction(self.library.clear_cache_action)
@@ -120,12 +124,12 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.settings_action)
         for window in self._utility_windows().values():
             window.geometry_changed.connect(lambda: self.settings_timer.start())
-        footer = QHBoxLayout()
+        self.footer = QGridLayout()
         self.status = QLabel("Ready")
         self.status.setAccessibleName("Task status")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        footer.addWidget(self.status, 1)
+
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
@@ -134,23 +138,43 @@ class MainWindow(QMainWindow):
         self.progress.setAccessibleName("Tasks completed")
         self.progress_label = QLabel("Ready")
         self.progress_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.progress_label.setWordWrap(True)
         self.rate_label = QLabel()
         self.rate_label.setAccessibleName("Download rate")
         self.rate_label.setToolTip("Recent transfer rate")
         self.rate_label.hide()
-        footer.addWidget(self.rate_label)
-        footer.addWidget(self.progress_label)
-        footer.addWidget(self.progress)
+
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.clicked.connect(self.controller.cancel)
-        footer.addWidget(self.cancel_button)
-        layout.addLayout(footer)
+        layout.addLayout(self.footer)
+        self._arrange_footer(False)
         self.error_label = QLabel()
         self.error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.error_label.setStyleSheet("color:#a32626")
         self.error_label.setWordWrap(True)
         layout.addWidget(self.error_label)
         self.setCentralWidget(root)
+
+    def _arrange_footer(self, compact):
+        while self.footer.count():
+            self.footer.takeAt(0)
+        for column in range(5):
+            self.footer.setColumnStretch(column, 0)
+        if compact:
+            self.footer.addWidget(self.status, 0, 0, 1, 3)
+            self.footer.addWidget(self.progress_label, 1, 0, 1, 3)
+            self.footer.addWidget(self.progress, 2, 0)
+            self.footer.addWidget(self.rate_label, 2, 1)
+            self.footer.addWidget(self.cancel_button, 2, 2)
+            self.footer.setColumnStretch(0, 1)
+            self.progress.setMaximumWidth(16777215)
+        else:
+            for column, widget in enumerate(
+                (self.status, self.rate_label, self.progress_label, self.progress, self.cancel_button)
+            ):
+                self.footer.addWidget(widget, 0, column)
+            self.footer.setColumnStretch(0, 1)
+            self.progress.setMaximumWidth(150)
 
     def _open_connection_settings(self):
         self.library.settings_dialog.present()
@@ -231,6 +255,10 @@ class MainWindow(QMainWindow):
             self.progress.setValue(0)
             self.progress_label.setText(state.phase if state.busy else "Ready")
         self.cancel_button.setEnabled(state.busy)
+        show_progress = state.busy or bool(state.book_progress)
+        self.progress.setVisible(show_progress)
+        self.progress_label.setVisible(show_progress)
+        self.cancel_button.setVisible(state.busy)
         self.library.update_state(state, allow_details=not self._pending_close)
         self.refresh_action.setEnabled(self.library.load_button.isEnabled())
         logs = state.logs + ((self._local_error,) if self._local_error else ())
@@ -267,6 +295,8 @@ class MainWindow(QMainWindow):
             # Complete this close event rather than issuing a nested close().
         self.timer.stop()
         self.local_timer.stop()
+        if self.library._details_dialog is not None:
+            self.library._details_dialog.close()
         for window in self._utility_windows().values():
             window.close()
         self._close_settings()
@@ -299,11 +329,12 @@ class MainWindow(QMainWindow):
         token = self.library.session_token() if self._token_touched else None
         self.preferences.schedule(
             str(self.controller.root),
-            [self.library.table.columnWidth(i) for i in range(self.library.table.columnCount())],
+            self.library.saved_column_widths(),
             token,
             {name: window.saveGeometry() for name, window in self._utility_windows().items()},
             self.library.settings_dialog.applied.include_cover,
             self.library.saved_group_expansion(),
+            self.library.saved_splitter_sizes(),
         )
 
     def _utility_windows(self):
@@ -363,11 +394,10 @@ class MainWindow(QMainWindow):
             expansion = settings.get("group_expansion", [])
             if isinstance(expansion, list):
                 self.library.restore_group_expansion(expansion)
+            self.library.restore_splitter_sizes(settings.get("splitter_sizes"))
             widths = settings.get("column_widths")
             if isinstance(widths, list) and len(widths) == self.library.table.columnCount():
-                for i, width in enumerate(widths):
-                    if type(width) is int and 24 <= width <= 3000:
-                        self.library.table.setColumnWidth(i, width)
+                self.library.restore_column_widths(widths)
             geometries = settings.get("window_geometry", {})
             if isinstance(geometries, dict):
                 for name, window in self._utility_windows().items():

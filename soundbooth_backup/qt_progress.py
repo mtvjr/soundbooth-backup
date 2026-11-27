@@ -132,11 +132,13 @@ class TitleDelegate(MacCheckboxDelegate):
         )
         title = view.text
         view.text = ""
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, view, painter, widget)
-        self._paint_checkbox(painter, view)
         painter.save()
         try:
-            painter.setClipRect(option.rect)
+            # Native decoration painting also needs the cell boundary when the
+            # branch, checkbox, and cover cannot all fit in a narrow section.
+            painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, view, painter, widget)
+            self._paint_checkbox(painter, view)
             selected = bool(view.state & QStyle.StateFlag.State_Selected)
             foreground = view.palette.color(
                 QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
