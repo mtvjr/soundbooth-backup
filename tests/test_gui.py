@@ -20,7 +20,7 @@ from tests.test_session import token_fixture
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
 if QT_AVAILABLE:
-    from PySide6.QtCore import Qt, QCoreApplication, QEvent
+    from PySide6.QtCore import Qt, QCoreApplication, QEvent, QPoint
     from PySide6.QtWidgets import QApplication, QLineEdit
     from soundbooth_backup.gui import MainWindow
 
@@ -715,6 +715,33 @@ class GuiTests(unittest.TestCase):
         self.window.library._clear_selection()
         self.assertEqual(group.checkState(0), Qt.CheckState.Unchecked)
         self.assertEqual(self.window.library._selected_ids, set())
+
+    def test_double_click_toggles_books_but_expands_and_collapses_groups(self):
+        from PySide6.QtTest import QTest
+
+        self.window.show()
+        self.app.processEvents()
+        tree = self.window.library.table
+        leaf = self.window.library._book_items["a"]
+        group = leaf.parent()
+        for expected in (Qt.CheckState.Checked, Qt.CheckState.Unchecked):
+            position = QPoint(tree.columnWidth(0) // 2, tree.visualItemRect(leaf).center().y())
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            self.app.processEvents()
+            self.assertEqual(leaf.checkState(0), expected)
+            self.assertEqual(
+                self.window.library._selected_ids,
+                {"a"} if expected == Qt.CheckState.Checked else set(),
+            )
+        for expanded in (False, True):
+            position = QPoint(tree.columnWidth(0) // 2, tree.visualItemRect(group).center().y())
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            self.app.processEvents()
+            self.assertEqual(group.isExpanded(), expanded)
+            self.assertEqual(group.checkState(0), Qt.CheckState.Unchecked)
+            self.assertEqual(self.window.library._selected_ids, set())
 
     def test_mouse_and_keyboard_operate_native_book_and_season_checkboxes(self):
         from PySide6.QtTest import QTest

@@ -179,6 +179,7 @@ class LibraryPane(QWidget):
         self.table.itemExpanded.connect(lambda item: self._remember_expansion(item, True))
         self.table.itemCollapsed.connect(lambda item: self._remember_expansion(item, False))
         self.table.itemChanged.connect(self._selection_changed)
+        self.table.itemDoubleClicked.connect(self._toggle_book_check)
         self.table.currentItemChanged.connect(self._highlight_changed)
         self.library_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.library_splitter.setChildrenCollapsible(False)
@@ -792,6 +793,15 @@ class LibraryPane(QWidget):
             for item in self._book_items.values():
                 item.setCheckState(0, Qt.CheckState.Unchecked)
         self._update_selection_count()
+
+    def _toggle_book_check(self, item, column):
+        if item.data(0, Qt.ItemDataRole.UserRole):
+            item.setCheckState(
+                0,
+                Qt.CheckState.Unchecked
+                if item.checkState(0) == Qt.CheckState.Checked
+                else Qt.CheckState.Checked,
+            )
 
     def _selection_changed(self, item, column):
         if self._updating_table or column != 0:
