@@ -1491,7 +1491,12 @@ class GuiTests(unittest.TestCase):
         pane.token.setText(token)
         pane.settings_dialog.apply()
         self.assertEqual(pane.token_status.text(), "Cookie format looks valid.")
-        grey = pane.token_status.palette().color(QPalette.ColorRole.WindowText)
+        grey = pane.settings_dialog.palette().color(
+            QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText
+        )
+        pane.token.setText("invalid")
+        pane.token.setText(token)
+        self.assertEqual(pane.token_status.palette().color(QPalette.ColorRole.WindowText), grey)
         fingerprint = hashlib.sha256(token.encode()).hexdigest()
         self.controller.state = replace(self.controller.state, authentication_verified=fingerprint)
         self.window._poll()
@@ -1501,6 +1506,7 @@ class GuiTests(unittest.TestCase):
         self.assertGreater(green.green(), green.red())
         pane.token.setText(token_fixture("A256GCM"))
         self.assertEqual(pane.token_status.text(), "Cookie format looks valid.")
+        self.assertEqual(pane.token_status.palette().color(QPalette.ColorRole.WindowText), grey)
         pane.token.setText(token)
         self.assertEqual(pane.token_status.text(), "Cookie verified.")
         self.controller.state = replace(self.controller.state, authentication_failure=fingerprint)
@@ -1509,6 +1515,10 @@ class GuiTests(unittest.TestCase):
         red = pane.token_status.palette().color(QPalette.ColorRole.WindowText)
         self.assertGreater(red.red(), red.green())
         self.assertNotIn(token, pane.token_status.text())
+        pane.token.setText(token_fixture("A256GCM"))
+        self.assertEqual(pane.token_status.palette().color(QPalette.ColorRole.WindowText), grey)
+        pane.token.clear()
+        self.assertEqual(pane.token_status.palette().color(QPalette.ColorRole.WindowText), grey)
 
     def test_application_launch_and_external_stop_exit_cleanly(self):
         import threading

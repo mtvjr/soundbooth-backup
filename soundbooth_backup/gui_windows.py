@@ -304,7 +304,7 @@ class BackupSettingsWindow(UtilityWindow):
         verified = valid and not rejected and self._authentication_verified == fingerprint
         if rejected:
             valid, message = False, "Session expired or rejected. Copy a new cookie."
-        palette = self.token_status.palette()
+        palette = self.palette()
         dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
         if not self.token.text().strip():
             text = message = "Paste your session cookie to connect."
