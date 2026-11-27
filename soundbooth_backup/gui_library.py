@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
-import hashlib
 
 from PySide6.QtCore import (
     Qt,
@@ -14,10 +13,8 @@ from PySide6.QtCore import (
     QTimer,
     QUrl,
 )
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QPainter, QPalette
+from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPalette
 from PySide6.QtWidgets import (
-    QFileDialog,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -28,7 +25,6 @@ from PySide6.QtWidgets import (
     QWidget,
     QSplitter,
     QStackedWidget,
-    QSizePolicy,
     QToolButton,
     QMessageBox,
     QMenu,
@@ -44,7 +40,6 @@ from .service import BookProgress, Options
 from .session import validate_session_token
 
 
-from PySide6.QtCore import Signal
 from .desktop import DesktopState
 from .qt_progress import SUBTITLE_ROLE, TwoLineDelegate, progress_indicator, group_progress
 
@@ -101,8 +96,6 @@ def episode_ranges(ordinals):
 class LibraryPane(QWidget):
     """Library selection, progress cells, and metadata previews."""
 
-    root_chosen = Signal()
-
     def __init__(self, controller, show_error, start_action, parent=None):
         super().__init__(parent)
         self.controller = controller
@@ -122,60 +115,29 @@ class LibraryPane(QWidget):
         self._last_entries = None
         self._detail_rendered = None
         self._build()
-        self.token.textChanged.connect(self._validate_token)
-        self._validate_token()
+        self._sync_settings()
 
     def _build(self):
         box = QVBoxLayout(self)
-        form = QGridLayout()
-        form.setColumnStretch(2, 1)
-        self.token = QLineEdit()
-        self.token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.token.setPlaceholderText("Session token (saved in OS credential store)")
-        self.token.setAccessibleName("Session token")
-        self.token.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.token.setToolTip(
-            "Insert the value of __Secure-authjs.session-token from your browser’s cookies for soundbooth.app."
+        self.settings_dialog = BackupSettingsWindow(self.controller.root, self._commit_connection, self)
+        self.token = self.settings_dialog.token
+        self.root_edit = self.settings_dialog.root_edit
+        self.token_status = self.settings_dialog.token_status
+        self.pick_root = self.settings_dialog.pick_root
+        self.settings_dialog.applied_changed.connect(self._sync_settings)
+        self.open_folder_action = QAction("Open Downloads Folder", self)
+        self.open_folder_action.triggered.connect(self._open_folder)
+        self.clear_cache_action = QAction("Clear Cache", self)
+        self.clear_cache_action.setToolTip(
+            "Remove temporary files. Keep audiobooks, book details, covers, and unfinished work."
         )
-        self.root_edit = QLineEdit(str(self.controller.root))
-        self.root_edit.setToolTip("Choose a download folder. Press Enter to apply an edited path.")
-        self.root_edit.setAccessibleName("Backup folder")
-        self.root_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.pick_root = QPushButton("Choose…")
-        self.pick_root.clicked.connect(self._pick_root)
-        self.open_folder_button = QPushButton("Open folder")
-        self.open_folder_button.clicked.connect(self._open_folder)
-        self.clear_cache_button = QPushButton("Clear cache")
-        self.clear_cache_button.setToolTip(
-            "Remove temporary files for all books. Keep audiobooks, book details, covers, and unfinished work."
-        )
-        self.clear_cache_button.clicked.connect(self._clear_cache)
-        self.token_status = QLabel()
-        self.token_status.setTextFormat(Qt.TextFormat.PlainText)
-        self.token_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.token_status.setMinimumWidth(20)
-        self.token_status.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.clear_cache_action.triggered.connect(self._clear_cache)
         self.load_button = QPushButton("Refresh Library")
+        self.load_button.setToolTip("Refresh your library from Soundbooth Theater.")
         self.load_button.clicked.connect(self._load_library)
-        label_alignment = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        for row_number, (caption, field) in enumerate(
-            (("Session cookie", self.token), ("Backup folder", self.root_edit))
-        ):
-            label = QLabel(caption)
-            label.setBuddy(field)
-            form.addWidget(label, row_number, 0, alignment=label_alignment)
-            form.addWidget(field, row_number, 2)
-        form.addWidget(self.token_status, 0, 1)
-        form.addWidget(self.load_button, 0, 3, alignment=Qt.AlignmentFlag.AlignLeft)
-        folder_actions = QHBoxLayout()
-        folder_actions.setContentsMargins(0, 0, 0, 0)
-        folder_actions.addWidget(self.pick_root)
-        folder_actions.addWidget(self.open_folder_button)
-        folder_actions.addWidget(self.clear_cache_button)
-        form.addLayout(folder_actions, 1, 3)
-        box.addLayout(form)
 
         row = QHBoxLayout()
+        row.addWidget(self.load_button)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Filter title, series, season, or author")
         self.search.setAccessibleName("Filter library")
@@ -236,7 +198,6 @@ class LibraryPane(QWidget):
         self.library_splitter.setSizes([880, 320])
         box.addWidget(self.library_splitter, 1)
 
-        self.settings_dialog = BackupSettingsWindow(self)
         self.selection_count = QLabel("0 selected")
         self.backup_button = QToolButton()
         self.backup_action = QAction("Back up selected", self.backup_button)
@@ -258,7 +219,7 @@ class LibraryPane(QWidget):
         actions.addWidget(self.selection_note)
         actions.addStretch()
         self.cover_notice = QLabel("Cover art off")
-        self.cover_notice.setToolTip("The next new backup will omit cover art.")
+        self.cover_notice.setToolTip("New backups will omit cover art.")
         self.cover_notice.hide()
         actions.addWidget(self.cover_notice)
         actions.addSpacing(10)
@@ -278,10 +239,25 @@ class LibraryPane(QWidget):
         box.addLayout(actions)
 
     def download_root(self) -> Path:
-        value = self.root_edit.text().strip()
-        if not value:
-            raise ValueError("Choose a backup folder first.")
-        return Path(value).expanduser().absolute()
+        return self.settings_dialog.applied.root
+
+    def session_token(self) -> str:
+        return self.settings_dialog.applied.token
+
+    def _commit_connection(self, settings):
+        if self.controller.snapshot().busy:
+            raise ValueError("Wait for the current operation to finish before applying settings.")
+        if settings.root != self.controller.root:
+            self.controller.change_root(settings.root)
+
+    def _sync_settings(self, *_):
+        try:
+            validate_session_token(self.session_token())
+            self._token_valid = True
+        except ValueError:
+            self._token_valid = False
+        self.load_button.setEnabled(self._token_valid and not self.controller.snapshot().busy)
+        self._update_file_actions()
 
     def network_settings(self) -> NetworkSettings:
         settings = self.settings_dialog.applied
@@ -398,56 +374,11 @@ class LibraryPane(QWidget):
         self.backup_button.setEnabled(self.backup_action.isEnabled() or replace_enabled)
         self.delete_button.setEnabled(idle and bool(self._checked_ids(downloaded=True)))
 
-    def _pick_root(self):
-        path = QFileDialog.getExistingDirectory(self, "Choose backup folder", self.root_edit.text())
-        if path:
-            self.root_edit.setText(path)
-            self.root_chosen.emit()
-
-    def _validate_token(self):
-        try:
-            validate_session_token(self.token.text())
-            self._token_valid = True
-            message = "Format looks valid. Refresh Library to check access."
-        except ValueError as exc:
-            self._token_valid = False
-            message = str(exc)
-        self._token_message = message
-        self._render_token_status(self.controller.snapshot())
-        self.load_button.setEnabled(self._token_valid and not self.controller.snapshot().busy)
-        self._update_file_actions()
-
-    def _render_token_status(self, state):
-        rejected = (
-            state.authentication_failure == hashlib.sha256(self.token.text().strip().encode()).hexdigest()
-        )
-        valid = self._token_valid and not rejected
-        message = (
-            "Soundbooth rejected this session. Copy a new session cookie, then refresh the library."
-            if rejected
-            else self._token_message
-        )
-        self.token_status.setText("✓" if valid else "✕")
-        palette = self.token_status.palette()
-        dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
-        color = ("#70d68c" if dark else "#237a3b") if valid else ("#ff8078" if dark else "#b42318")
-        palette.setColor(QPalette.ColorRole.WindowText, QColor(color))
-        self.token_status.setPalette(palette)
-        self.token_status.setToolTip(message)
-        self.token_status.setAccessibleName(
-            "Session cookie rejected"
-            if rejected
-            else "Session cookie format valid"
-            if valid
-            else "Session cookie format invalid"
-        )
-        self.token_status.setAccessibleDescription(message)
-
     def _load_library(self):
         self._start_action()
         try:
             self.controller.load_library(
-                validate_session_token(self.token.text()),
+                validate_session_token(self.session_token()),
                 self.network_settings(),
                 self.download_root(),
             )
@@ -476,20 +407,19 @@ class LibraryPane(QWidget):
             if not ids:
                 raise ValueError("Select at least one book that is not already backed up.")
             options = Options(
-                no_cover=self.settings_dialog.applied.no_cover,
+                no_cover=not self.settings_dialog.applied.include_cover,
                 replace_backups=replace_existing,
             )
             offline = {row.entry.id for row in self._checked_backups() if row.run_id and row.offline}
             self.controller.backup_selected(
-                self.token.text().strip()
+                self.session_token()
                 if not replace_existing and set(ids) <= offline
-                else validate_session_token(self.token.text()),
+                else validate_session_token(self.session_token()),
                 ids,
                 self.download_root(),
                 options,
                 self.network_settings(),
             )
-            self.settings_dialog.consume_cover_choice()
         except Exception as exc:
             self._show_error(exc)
 
@@ -783,7 +713,7 @@ class LibraryPane(QWidget):
                 if state.busy
                 else "Refresh Library to load complete details."
                 if self._token_valid
-                else "Enter a valid session cookie and refresh the library to load details."
+                else "Set your session cookie in Backup Settings, then refresh the library to load details."
             )
         self.details_panel.show_metadata(
             book.title if book else entry.title,
@@ -850,6 +780,8 @@ class LibraryPane(QWidget):
             else "Loading library…"
             if state.busy
             else "Refresh Library to load your purchases."
+            if self._token_valid
+            else "Set your session cookie in Backup Settings, then choose Refresh Library."
         )
         self.empty_message.setText(message)
         self.library_stack.setCurrentWidget(self.table if visible else self.empty_message)
@@ -871,8 +803,8 @@ class LibraryPane(QWidget):
         return image
 
     def update_state(self, state: DesktopState, *, allow_details: bool = True) -> None:
-        self._render_token_status(state)
-        self.cover_notice.setVisible(self.settings_dialog.applied.no_cover)
+        self.settings_dialog.set_authentication_failure(state.authentication_failure)
+        self.cover_notice.setVisible(not self.settings_dialog.applied.include_cover)
         mutable = (
             self.load_button,
             self.search,
@@ -884,7 +816,7 @@ class LibraryPane(QWidget):
             self.root_edit,
             self.pick_root,
             self.delete_button,
-            self.clear_cache_button,
+            self.clear_cache_action,
         )
         self.settings_dialog.set_editable(not state.busy)
         for widget in mutable:
@@ -934,6 +866,6 @@ class LibraryPane(QWidget):
             self._maybe_load_details()
             if not state.busy or state.phase in ("backing up", "resuming"):
                 self.controller.prefetch_library(
-                    self.token.text() if self._token_valid else "", self.network_settings()
+                    self.session_token() if self._token_valid else "", self.network_settings()
                 )
         self._update_file_actions()

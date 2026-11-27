@@ -14,6 +14,7 @@ from soundbooth_backup.desktop import DesktopState
 from soundbooth_backup.inventory import LocalBackup
 from soundbooth_backup.models import Book, Chapter, LibraryEntry
 from soundbooth_backup.service import BookProgress
+from soundbooth_backup.preferences import PreferenceWarnings
 from tests.test_session import token_fixture
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -146,14 +147,15 @@ class GuiTests(unittest.TestCase):
                 dialog.project.click()
                 opened.assert_called_once_with(QUrl("https://example.org/project"))
 
-    def test_draft_folder_disables_file_actions_until_committed(self):
+    def test_draft_folder_does_not_change_active_file_actions_until_applied(self):
         pane = self.window.library
         pane.token.setText(token_fixture())
+        pane.settings_dialog.apply()
         pane._check_visible(True)
         self.assertTrue(pane.backup_action.isEnabled())
         pane.root_edit.setText("/tmp/synthetic-new-folder")
         pane.root_edit.textEdited.emit(pane.root_edit.text())
-        self.assertFalse(pane.backup_action.isEnabled())
+        self.assertTrue(pane.backup_action.isEnabled())
         self.assertFalse(pane.verify_button.isEnabled())
         self.assertFalse(pane.delete_button.isEnabled())
         from PySide6.QtTest import QTest
@@ -161,7 +163,7 @@ class GuiTests(unittest.TestCase):
         original = self.controller.root
         QTest.qWait(650)
         self.assertEqual(self.controller.root, original)
-        pane.root_edit.editingFinished.emit()
+        pane.settings_dialog.apply()
         self.assertEqual(self.controller.root, Path("/tmp/synthetic-new-folder"))
 
     def test_bulk_and_native_group_selection_update_actions_once(self):
@@ -355,7 +357,7 @@ class GuiTests(unittest.TestCase):
 
         pane = self.window.library
         dialog = pane.settings_dialog
-        self.window.settings_button.click()
+        self.window.settings_action.trigger()
         self.assertTrue(dialog.isVisible())
         self.assertFalse(dialog.isModal())
         apply_button = dialog.buttons.button(QDialogButtonBox.StandardButton.Apply)
@@ -370,11 +372,136 @@ class GuiTests(unittest.TestCase):
         dialog.buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
         self.assertFalse(dialog.isVisible())
         self.assertEqual(pane.network_settings().interval, 4)
-        self.window.settings_button.click()
+        self.window.settings_action.trigger()
         self.assertEqual(dialog.interval.value(), 4)
         self.assertIs(pane.settings_dialog, dialog)
         dialog.close()
         self.assertEqual(self.controller.calls, [])
+
+    def test_settings_cancel_discards_connection_and_options_without_saving_drafts(self):
+        from unittest.mock import Mock
+
+        pane = self.window.library
+        dialog = pane.settings_dialog
+        preferences = Mock(restore=None)
+        preferences.poll.return_value = None
+        self.window.preferences = preferences
+        dialog.present()
+        dialog.token.setText(token_fixture())
+        dialog.root_edit.setText("/tmp/synthetic-draft")
+        dialog.interval.setValue(7)
+        self.window._save_settings()
+        self.assertEqual(preferences.schedule.call_args.args[0], str(self.controller.root))
+        self.assertIsNone(preferences.schedule.call_args.args[2])
+        self.assertEqual(pane.session_token(), "")
+        original = pane.download_root()
+        dialog.reject()
+        self.assertEqual(dialog.token.text(), "")
+        self.assertEqual(dialog.root_edit.text(), str(original))
+        self.assertEqual(dialog.interval.value(), 2)
+        self.assertEqual(self.controller.calls, [])
+
+    def test_invalid_folder_prevents_entire_settings_apply_and_reports_inline(self):
+        dialog = self.window.library.settings_dialog
+        with tempfile.TemporaryDirectory() as temporary:
+            file = Path(temporary) / "a-file"
+            file.write_text("synthetic")
+            dialog.root_edit.setText(str(file / "child"))
+            dialog.token.setText(token_fixture())
+            dialog.interval.setValue(7)
+            dialog.apply()
+            self.assertIn("not a file", dialog.root_error.text())
+            self.assertEqual(dialog.applied.token, "")
+            self.assertEqual(dialog.applied.interval, 2)
+        dialog.root_edit.setText(str(self.controller.root))
+        dialog.apply()
+        self.assertEqual(dialog.applied.token, token_fixture())
+        self.assertEqual(dialog.applied.interval, 7)
+
+    def test_preference_failures_show_in_settings_and_clear_after_success(self):
+        warning = PreferenceWarnings(
+            settings="Settings could not be saved.", credentials="Session remains in memory only."
+        )
+        self.window._show_preference_warnings(warning)
+        dialog = self.window.library.settings_dialog
+        self.assertEqual(dialog.save_error.text(), warning.settings)
+        self.assertEqual(dialog.token_error.text(), warning.credentials)
+        self.window._show_preference_warnings(PreferenceWarnings())
+        self.assertEqual(dialog.token_error.text(), warning.credentials)
+        self.window._show_preference_warnings(PreferenceWarnings(credentials=""))
+        self.assertEqual(dialog.save_error.text(), "")
+        self.assertEqual(dialog.token_error.text(), "")
+        self.assertEqual(self.window._local_error, "")
+
+    def test_first_launch_guides_setup_and_help_can_reopen_it(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+
+        preferences = Mock()
+        preferences.restore = Future()
+        preferences.restore.set_result(({}, "", PreferenceWarnings()))
+        preferences.poll.return_value = None
+        self.window.preferences = preferences
+        self.window._poll_settings()
+        self.app.processEvents()
+        guide = self.window.connection_dialog
+        dialog = self.window.library.settings_dialog
+        self.assertTrue(guide.isVisible())
+        self.assertFalse(dialog.isVisible())
+        guide.close()
+        self.window.setup_action.trigger()
+        self.assertTrue(guide.isVisible())
+        guide.settings_button.click()
+        self.assertTrue(dialog.isVisible())
+        self.assertTrue(guide.isVisible())
+        self.assertFalse(self.window.refresh_action.isEnabled())
+        dialog.token.setText(token_fixture())
+        dialog.apply()
+        self.assertTrue(self.window.refresh_action.isEnabled())
+        self.assertFalse(self.window.settings_action.shortcut().isEmpty())
+        self.assertTrue(self.window.refresh_action.shortcuts())
+        self.window.refresh_action.trigger()
+        self.assertEqual(self.controller.calls[-1][0], "library")
+
+    def test_connection_help_is_independent_reusable_and_scrolls_large_text(self):
+        from PySide6.QtGui import QFont
+        from PySide6.QtCore import QUrl
+
+        settings = self.window.library.settings_dialog
+        guide = self.window.connection_dialog
+        self.window.settings_action.trigger()
+        self.app.processEvents()
+        settings_size = settings.size()
+        settings.guide_button.click()
+        self.app.processEvents()
+        self.assertTrue(guide.isVisible())
+        self.assertFalse(guide.isModal())
+        self.assertEqual(settings.size(), settings_size)
+        self.assertTrue(settings.isVisible())
+        font = QFont(guide.font())
+        font.setPointSize(24)
+        guide.setFont(font)
+        guide.resize(480, 280)
+        self.app.processEvents()
+        self.assertGreater(guide.scroll_area.verticalScrollBar().maximum(), 0)
+        for label in guide.instructions:
+            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+            self.assertTrue(label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        last = guide.instructions[-1]
+        guide.scroll_area.ensureWidgetVisible(last)
+        self.app.processEvents()
+        self.assertGreater(guide.scroll_area.verticalScrollBar().value(), 0)
+        with patch("soundbooth_backup.gui_windows.QDesktopServices.openUrl") as opened:
+            guide.website_button.click()
+            opened.assert_called_once_with(QUrl("https://soundbooth.app"))
+        guide.close()
+        self.window.settings_action.trigger()
+        self.assertFalse(guide.isVisible())
+        self.window.setup_action.trigger()
+        self.assertIs(self.window.connection_dialog, guide)
+        self.assertTrue(guide.isVisible())
+        settings.close()
+        self.assertTrue(guide.isVisible())
 
     def test_utility_windows_restore_geometry_and_close_without_stopping_work(self):
         from concurrent.futures import Future
@@ -386,8 +513,10 @@ class GuiTests(unittest.TestCase):
         dialog.resize(760, 420)
         preferences = Mock()
         preferences.restore = Future()
-        preferences.restore.set_result(({"window_geometry": {"activity": geometry}}, "", ""))
-        preferences.poll.return_value = ""
+        preferences.restore.set_result(
+            ({"window_geometry": {"activity": geometry}}, "", PreferenceWarnings())
+        )
+        preferences.poll.return_value = None
         self.window.preferences = preferences
         self.window._poll_settings()
         self.assertEqual((dialog.width(), dialog.height()), (650, 330))
@@ -441,7 +570,7 @@ class GuiTests(unittest.TestCase):
         pane.root_edit.setText("/tmp/draft-folder")
         self.window._poll()
         self.assertEqual(self.controller.root, original)
-        pane.root_edit.editingFinished.emit()
+        pane.settings_dialog.apply()
         self.assertEqual(self.controller.root, Path("/tmp/draft-folder"))
         self.assertEqual(self.controller.calls[-1], ("local", (Path("/tmp/draft-folder"),)))
         pane.table.setCurrentItem(pane._book_items["a"])
@@ -460,6 +589,7 @@ class GuiTests(unittest.TestCase):
         pane = self.window.library
         token = token_fixture()
         pane.token.setText(token)
+        pane.settings_dialog.apply()
         self.controller.state = replace(
             self.controller.state, authentication_failure=hashlib.sha256(token.encode()).hexdigest()
         )
@@ -468,15 +598,17 @@ class GuiTests(unittest.TestCase):
         self.assertIn("rejected", pane.token_status.toolTip())
         self.assertTrue(pane.load_button.isEnabled())
         pane.token.setText(token_fixture("A256GCM"))
+        pane.settings_dialog.apply()
         self.assertEqual(pane.token_status.text(), "✓")
-        pane.settings_dialog.no_cover.setChecked(True)
+        pane.settings_dialog.include_cover.setChecked(False)
         self.window._poll()
         self.assertTrue(pane.cover_notice.isHidden())
 
         pane.settings_dialog.apply()
         self.window._poll()
         self.assertFalse(pane.cover_notice.isHidden())
-        pane.settings_dialog.consume_cover_choice()
+        pane.settings_dialog.include_cover.setChecked(True)
+        pane.settings_dialog.apply()
         self.window._poll()
         self.assertTrue(pane.cover_notice.isHidden())
 
@@ -505,12 +637,12 @@ class GuiTests(unittest.TestCase):
 
         preferences = Mock()
         preferences.restore = Future()
-        preferences.poll.return_value = ""
+        preferences.poll.return_value = None
         controller = FakeController()
         window = MainWindow(controller, preferences)
         try:
             self.assertEqual(controller.calls, [])
-            preferences.restore.set_result(({"download_root": "/saved/downloads"}, "", ""))
+            preferences.restore.set_result(({"download_root": "/saved/downloads"}, "", PreferenceWarnings()))
             window._poll()
             self.assertEqual(controller.calls[-1], ("local", (Path("/saved/downloads"),)))
         finally:
@@ -519,6 +651,7 @@ class GuiTests(unittest.TestCase):
 
     def test_library_selection_survives_filter_and_hidden_items_are_backed_up(self):
         self.window.library.token.setText(token_fixture())
+        self.window.library.settings_dialog.apply()
         self.window.library._book_items["a"].setCheckState(0, Qt.CheckState.Checked)
         self.app.processEvents()
         self.window.library.search.setText("Beta")
@@ -674,14 +807,16 @@ class GuiTests(unittest.TestCase):
 
     def test_loading_library_passes_selected_download_folder_for_reconciliation(self):
         self.window.library.root_edit.setText("/tmp/user-downloads")
-        self.window.library.root_edit.editingFinished.emit()
+        self.window.library.settings_dialog.apply()
         self.window.library.token.setText(token_fixture())
+        self.window.library.settings_dialog.apply()
         self.window.library._load_library()
         self.assertEqual(self.controller.calls[-1][0], "library")
         self.assertEqual(self.controller.calls[-1][1][2], Path("/tmp/user-downloads"))
 
     def test_continue_uses_checks_and_sidebar_open_uses_the_highlight(self):
         self.window.library.token.setText(token_fixture())
+        self.window.library.settings_dialog.apply()
         row = LocalBackup(
             entry=self.controller.state.entries[0],
             manifest=Path("/saved/manifest.json"),
@@ -713,10 +848,12 @@ class GuiTests(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
         pane = self.window.library
-        folder = pane.root_edit.mapTo(self.window, pane.root_edit.rect().center())
-        for button in (pane.open_folder_button, pane.clear_cache_button):
-            center = button.mapTo(self.window, button.rect().center())
-            self.assertLess(abs(center.y() - folder.y()), 3)
+        file_menu = self.window.menuBar().actions()[0].menu()
+        self.assertEqual(file_menu.title(), "&File")
+        self.assertIn(pane.open_folder_action, file_menu.actions())
+        self.assertIn(pane.clear_cache_action, file_menu.actions())
+        self.assertIn(self.window.settings_action, file_menu.actions())
+        self.assertEqual(pane.open_folder_action.text(), "Open Downloads Folder")
         table_bottom = pane.table.mapTo(self.window, pane.table.rect().bottomRight()).y()
         for button in (pane.verify_button, pane.delete_button, pane.backup_button):
             self.assertGreater(button.mapTo(self.window, button.rect().center()).y(), table_bottom)
@@ -724,7 +861,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(pane.verify_button.isEnabled())
         self.assertFalse(hasattr(pane, "continue_button"))
         self.assertFalse(pane.backup_action.isEnabled())
-        self.assertTrue(pane.clear_cache_button.isEnabled())
+        self.assertTrue(pane.clear_cache_action.isEnabled())
 
     def test_verify_passes_all_checked_books_even_when_filtered_and_highlight_changes(self):
         rows = tuple(
@@ -822,12 +959,13 @@ class GuiTests(unittest.TestCase):
         verify = pane.verify_button.mapTo(self.window, pane.verify_button.rect().center())
         self.assertLess(abs(count.y() - verify.y()), 3)
         self.assertLess(verify.x() - count.x(), 180)
-        self.assertEqual(self.window.settings_button.text(), "Backup settings…")
+        self.assertEqual(self.window.settings_action.text(), "Backup Settings…")
         self.assertEqual(pane._book_items["a"].text(3), "—")
         self.assertIn("available", pane._book_items["a"].toolTip(3))
 
     def test_backup_progress_tracks_original_run_while_tree_remains_interactive(self):
         self.window.library.token.setText(token_fixture())
+        self.window.library.settings_dialog.apply()
         self.controller.state = replace(
             self.controller.state,
             busy=True,
@@ -944,12 +1082,12 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.window.library._step_widgets["a"][0].maximum(), 1)
         preferences = Mock()
         preferences.restore = None
-        preferences.poll.return_value = ""
+        preferences.poll.return_value = None
         self.window.preferences = preferences
         self.window.library.table.setColumnWidth(4, 260)
         self.window._save_settings()
         self.assertEqual(preferences.schedule.call_args.args[1][-1], 260)
-        self.assertEqual(len(preferences.schedule.call_args.args), 4)
+        self.assertEqual(len(preferences.schedule.call_args.args), 5)
 
     def test_pending_close_waits_for_idle_and_clears_token(self):
         self.window.library.token.setText("secret-to-clear")
@@ -967,8 +1105,9 @@ class GuiTests(unittest.TestCase):
         self.window.library.token.setText("x" * 6000)
         self.assertEqual(len(self.window.library.token.text()), 6000)
         self.assertEqual(self.window.library.token.echoMode(), QLineEdit.EchoMode.Password)
+        self.window.library.token.clear()
         self.window.library.root_edit.setText("/tmp/new-root")
-        self.window.library.root_edit.editingFinished.emit()
+        self.window.library.settings_dialog.apply()
         self.assertEqual(self.controller.root, Path("/tmp/new-root"))
 
     def test_dynamic_status_and_errors_are_plain_text(self):
@@ -1056,6 +1195,7 @@ class GuiTests(unittest.TestCase):
     def test_library_prefetch_starts_without_highlighting_any_row(self):
         self.assertIsNone(self.window.library._highlighted_id())
         self.window.library.token.setText(token_fixture())
+        self.window.library.settings_dialog.apply()
         self.window._poll()
         self.assertEqual(self.controller.prefetches[-1][0], token_fixture())
         self.assertFalse(any(call[0] == "details" for call in self.controller.calls))
@@ -1104,12 +1244,12 @@ class GuiTests(unittest.TestCase):
             self.window.library.delete_button.click()
         self.assertEqual(self.controller.calls[-1][0], "delete")
         self.assertEqual(self.controller.calls[-1][1][0], ["a"])
-        self.window.library.clear_cache_button.click()
+        self.window.library.clear_cache_action.trigger()
         self.assertEqual(self.controller.calls[-1][0], "clear cache")
         self.controller.state = replace(self.controller.state, busy=True)
         self.window._poll()
         self.assertFalse(self.window.library.delete_button.isEnabled())
-        self.assertFalse(self.window.library.clear_cache_button.isEnabled())
+        self.assertFalse(self.window.library.clear_cache_action.isEnabled())
 
     def test_backup_and_delete_enable_and_target_only_applicable_checked_books(self):
 
@@ -1123,6 +1263,7 @@ class GuiTests(unittest.TestCase):
             ),
         )
         pane.token.setText(token_fixture())
+        pane.settings_dialog.apply()
         for checked, backup_enabled, delete_enabled in (
             ((), False, False),
             (("a",), False, True),
@@ -1152,9 +1293,11 @@ class GuiTests(unittest.TestCase):
         self.assertIn("Alpha", dialog.call_args.args[1])
         self.assertNotIn("Beta", dialog.call_args.args[1])
         pane.token.clear()
+        pane.settings_dialog.apply()
         self.assertFalse(pane.backup_action.isEnabled())
         self.assertTrue(pane.delete_button.isEnabled())
         pane.token.setText(token_fixture())
+        pane.settings_dialog.apply()
         self.controller.state = replace(
             self.controller.state,
             local_backups=(
@@ -1185,14 +1328,20 @@ class GuiTests(unittest.TestCase):
     def test_layout_gives_fields_and_library_space(self):
         self.window.show()
         self.app.processEvents()
-        self.assertGreater(self.window.library.token.width(), 600)
-        self.assertGreater(self.window.library.root_edit.width(), 550)
+        self.window.settings_action.trigger()
+        self.app.processEvents()
+        self.assertGreater(self.window.library.token.width(), 400)
+        self.assertGreater(self.window.library.root_edit.width(), 400)
+        self.assertTrue(self.window.library.settings_dialog.isAncestorOf(self.window.library.token))
+        self.assertTrue(self.window.library.settings_dialog.isAncestorOf(self.window.library.root_edit))
+        self.window.library.settings_dialog.close()
         self.assertGreater(self.window.library.table.height(), 300)
         self.assertTrue(self.window.library.table.rootIsDecorated())
         self.assertFalse(self.window.library.settings_dialog.isVisible())
 
     def test_sidebar_follows_highlight_and_fetches_once_without_changing_backup_checks(self):
         self.window.library.token.setText(token_fixture())
+        self.window.library.settings_dialog.apply()
         self.window.library.table.setCurrentItem(self.window.library._book_items["a"])
         self.window._poll()
         self.assertEqual(self.controller.calls[-1][0], "details")
@@ -1292,7 +1441,7 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(pane.open_book_button.isEnabled())
         self.assertLess(before.y(), self.window.height())
 
-    def test_token_validation_updates_immediately_and_poll_cannot_reenable_invalid_input(self):
+    def test_draft_token_validation_is_immediate_and_operations_use_applied_token(self):
         self.assertFalse(self.window.library.load_button.isEnabled())
         self.window.library.token.setText("https://soundbooth.app/player/library")
         self.assertIn("website address", self.window.library.token_status.toolTip())
@@ -1305,6 +1454,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.controller.calls, [])
         token = token_fixture()
         self.window.library.token.setText(token)
+        self.window.library.settings_dialog.apply()
         self.assertTrue(self.window.library.load_button.isEnabled())
         self.assertIn("Refresh Library to check access", self.window.library.token_status.toolTip())
         self.assertEqual(self.window.library.token_status.text(), "✓")
@@ -1313,18 +1463,21 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.controller.calls[-1][1][0], token)
         self.window.library.token.setText("truncated")
         self.window._poll()
-        self.assertFalse(self.window.library.load_button.isEnabled())
-        self.assertFalse(self.window.library.backup_action.isEnabled())
+        self.assertTrue(self.window.library.load_button.isEnabled())
+        self.assertEqual(self.window.library.session_token(), token)
         self.assertNotIn(token, self.window.library.token_status.toolTip())
         self.assertEqual(self.window.library.token_status.text(), "✕")
         self.window.library.token.clear()
         self.assertIn("Paste your session cookie", self.window.library.token_status.toolTip())
         self.window.show()
         self.app.processEvents()
+        dialog = self.window.library.settings_dialog
+        dialog.present()
+        self.app.processEvents()
         icon = self.window.library.token_status.mapTo(
-            self.window, self.window.library.token_status.rect().center()
+            dialog, self.window.library.token_status.rect().center()
         )
-        field = self.window.library.token.mapTo(self.window, self.window.library.token.rect().center())
+        field = self.window.library.token.mapTo(dialog, self.window.library.token.rect().center())
         self.assertLess(icon.x(), field.x())
         self.assertLess(abs(icon.y() - field.y()), 3)
 
@@ -1337,15 +1490,14 @@ class GuiTests(unittest.TestCase):
         with patch("soundbooth_backup.gui.create_preferences", return_value=None):
             self.assertEqual(launch(Path("/tmp/unused-gui-root"), external_cancel=stop), 0)
 
-    def test_load_button_beside_cookie_and_every_column_can_resize(self):
+    def test_refresh_beside_filter_and_every_column_can_resize(self):
         self.window.show()
         self.app.processEvents()
-        token = self.window.library.token.mapTo(self.window, self.window.library.token.rect().center())
-        button = self.window.library.load_button.mapTo(
-            self.window, self.window.library.load_button.rect().center()
-        )
-        self.assertLess(abs(token.y() - button.y()), 10)
-        self.assertGreater(button.x(), token.x())
+        pane = self.window.library
+        search = pane.search.mapTo(self.window, pane.search.rect().center())
+        button = pane.load_button.mapTo(self.window, pane.load_button.rect().center())
+        self.assertLess(abs(search.y() - button.y()), 10)
+        self.assertLess(button.x(), search.x())
         self.assertEqual(self.window.library.load_button.text(), "Refresh Library")
         header = self.window.library.table.header()
         for col in range(self.window.library.table.columnCount()):
@@ -1361,19 +1513,22 @@ class GuiTests(unittest.TestCase):
             credentials = Mock()
             credentials.load.return_value = token_fixture()
             store = PreferencesStore(Path(folder), credentials)
-            store.save("/saved/downloads", [40, 420, 200, 100, 160], None)
+            store.save("/saved/downloads", [40, 420, 200, 100, 160], None, include_cover=False)
             session = PreferencesSession(store)
             session.restore.result()
             self.window.preferences = session
             self.window._poll_settings()
             self.assertEqual(self.window.library.root_edit.text(), "/saved/downloads")
             self.assertEqual(self.window.library.token.text(), token_fixture())
+            self.assertFalse(self.window.library.settings_dialog.applied.include_cover)
+            self.assertFalse(self.window.library.settings_dialog.include_cover.isChecked())
             self.assertEqual(self.window.library.table.columnWidth(0), 40)
-            self.window.library.root_edit.setText("/changed/downloads")
-            self.window.library.root_edit.editingFinished.emit()
+            self.window.library.root_edit.setText("/tmp/changed-downloads")
+            self.window.library.settings_dialog.apply()
             self.window.close()
             self.assertEqual(self.window.library.token.text(), "")
-            self.assertEqual(store.load()[0]["download_root"], "/changed/downloads")
+            self.assertEqual(store.load()[0]["download_root"], "/tmp/changed-downloads")
+            self.assertIs(store.load()[0]["include_cover_art"], False)
             credentials.save.assert_not_called()  # Clearing the widget on exit does not delete the saved cookie.
 
     def test_slow_restore_does_not_replace_user_edits(self):
@@ -1382,13 +1537,15 @@ class GuiTests(unittest.TestCase):
 
         preferences = Mock()
         preferences.restore = Future()
-        preferences.poll.return_value = ""
+        preferences.poll.return_value = None
         self.window.preferences = preferences
         self.window.library.root_edit.setText("/typed/downloads")
         self.window.library.root_edit.textEdited.emit("/typed/downloads")
         self.window.library.token.setText("user-edit")
         self.window.library.token.textEdited.emit("user-edit")
-        preferences.restore.set_result(({"download_root": "/saved/downloads"}, token_fixture(), ""))
+        preferences.restore.set_result(
+            ({"download_root": "/saved/downloads"}, token_fixture(), PreferenceWarnings())
+        )
         self.window._poll_settings()
         self.assertEqual(self.window.library.root_edit.text(), "/typed/downloads")
         self.assertEqual(self.window.library.token.text(), "user-edit")
@@ -1457,6 +1614,7 @@ class GuiTests(unittest.TestCase):
 
         pane = self.window.library
         pane.token.setText(token_fixture())
+        pane.settings_dialog.apply()
         self.controller.state = replace(
             self.controller.state,
             local_backups=(
@@ -1482,7 +1640,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(any(call[0] == "backup" for call in self.controller.calls))
         pane.backup_button.click()
         self.assertFalse(any(call[0] == "backup" for call in self.controller.calls))
-        pane.settings_dialog.no_cover.setChecked(True)
+        pane.settings_dialog.include_cover.setChecked(False)
         pane.settings_dialog.apply()
         with patch(
             "soundbooth_backup.gui_library.LibraryPane._confirm_destructive", return_value=True
@@ -1494,7 +1652,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual((name, args[1]), ("backup", ["a"]))
         self.assertTrue(args[3].replace_backups)
         self.assertTrue(args[3].no_cover)
-        self.assertFalse(pane.settings_dialog.no_cover.isChecked())
+        self.assertFalse(pane.settings_dialog.include_cover.isChecked())
         for choice in ("replace_backups", "no_cover", "refresh_sources"):
             self.assertNotIn(choice, args[3].to_dict())
         self.controller.state = replace(self.controller.state, busy=True)
@@ -1532,6 +1690,7 @@ class GuiTests(unittest.TestCase):
 
         pane = self.window.library
         pane.token.setText(token_fixture())
+        pane.settings_dialog.apply()
         pane._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
         self.app.processEvents()
         self.window.show()
@@ -1602,6 +1761,7 @@ class GuiTests(unittest.TestCase):
         self.window._poll()
         pane = self.window.library
         pane.token.setText(token_fixture())
+        pane.settings_dialog.apply()
         pane._check_visible(True)
         pane.search.setText("Episode ten")
         for i in range(pane.table.topLevelItemCount()):

@@ -1,18 +1,35 @@
-"""Owned modeless utility windows for backup settings and activity."""
+"""Owned modeless utility windows for settings, connection help, and logs."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+import os
+import hashlib
 
-from PySide6.QtCore import Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import Signal, Qt, QUrl
+from PySide6.QtGui import QTextCursor, QPalette, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGridLayout,
+    QLineEdit,
+    QFileDialog,
+    QPushButton,
+    QGroupBox,
+    QLabel,
     QPlainTextEdit,
+    QScrollArea,
+    QSizePolicy,
+    QWidget,
+    QLayout,
     QVBoxLayout,
 )
+
+
+from .session import validate_session_token
+from .errors import BackupError
 
 
 class UtilityWindow(QDialog):
@@ -35,36 +52,143 @@ class UtilityWindow(QDialog):
         self.geometry_changed.emit()
 
 
+class ConnectionSetupWindow(UtilityWindow):
+    open_settings_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__("Connection Setup", parent)
+        layout = QVBoxLayout(self)
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        instructions_layout = QVBoxLayout(content)
+        instructions_layout.setContentsMargins(20, 20, 20, 20)
+        instructions_layout.setSpacing(16)
+        instructions_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
+        steps = (
+            "1. Sign in to Soundbooth in your browser.",
+            "2. Open your browser’s developer tools. Find Cookies under Application or Storage.",
+            "3. Select https://soundbooth.app. Copy only the Value of the cookie named __Secure-authjs.session-token.",
+            "4. Open Backup Settings. Paste the cookie into Session cookie, choose your backup folder, and click Apply.",
+            "5. Close Settings and choose Refresh Library in the main window.",
+            "This cookie grants access to your account. Keep it private. The app stores it in your OS credential store.",
+        )
+        self.instructions = []
+        for index, text in enumerate(steps):
+            label = QLabel(text)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+            )
+            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            instructions_layout.addWidget(label)
+            self.instructions.append(label)
+            if index == 0:
+                self.website_button = QPushButton("Open Soundbooth in browser")
+                self.website_button.clicked.connect(
+                    lambda: QDesktopServices.openUrl(QUrl("https://soundbooth.app"))
+                )
+                instructions_layout.addWidget(self.website_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        instructions_layout.addStretch()
+        self.scroll_area.setWidget(content)
+        layout.addWidget(self.scroll_area, 1)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.settings_button = self.buttons.addButton(
+            "Open Backup Settings…", QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.settings_button.clicked.connect(self.open_settings_requested.emit)
+        self.buttons.rejected.connect(self.close)
+        layout.addWidget(self.buttons)
+        self.resize(640, 500)
+
+
 @dataclass(frozen=True)
 class BackupSettings:
-    no_cover: bool = False
+    root: Path
+    token: str = field(default="", repr=False)
+    include_cover: bool = True
     interval: float = 2
     rate: float = 2
 
 
 class BackupSettingsWindow(UtilityWindow):
-    def __init__(self, parent=None):
-        super().__init__("Backup settings", parent)
-        self.applied = BackupSettings()
+    applied_changed = Signal(object, object)
+    setup_requested = Signal()
+
+    def __init__(self, root: Path, commit, parent=None):
+        super().__init__("Backup Settings", parent)
+        self.applied = BackupSettings(root=root)
+        self._commit = commit
+        self._editable = True
+        self._authentication_failure = None
         layout = QVBoxLayout(self)
-        form = QFormLayout()
-        self.no_cover = QCheckBox()
-        self.no_cover.setAccessibleName("Skip cover art")
-        self.no_cover.setToolTip("For the next backup only.")
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
+        library = QGroupBox("Library")
+        form = QGridLayout(library)
+        form.setColumnStretch(2, 1)
+        self.token = QLineEdit()
+        self.token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token.setPlaceholderText("Paste session cookie")
+        self.token.setAccessibleName("Session cookie")
+        self.token.setToolTip("Insert the value of __Secure-authjs.session-token from soundbooth.app.")
+        self.token_status = QLabel()
+        self.token_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.token_status.setMinimumWidth(20)
+        self.token_status.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.token_error = self._error_label()
+        self.root_edit = QLineEdit(str(root))
+        self.root_edit.setAccessibleName("Backup folder")
+        self.root_edit.setToolTip("Choose where completed audiobooks are saved.")
+        self.pick_root = QPushButton("Choose…")
+        self.pick_root.clicked.connect(self._pick_root)
+        self.root_error = self._error_label()
+        for row, caption, control in (
+            (0, "Session cookie", self.token),
+            (2, "Backup folder", self.root_edit),
+        ):
+            label = QLabel(caption)
+            label.setBuddy(control)
+            form.addWidget(
+                label, row, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            form.addWidget(control, row, 2)
+        form.addWidget(self.token_status, 0, 1)
+        self.guide_button = QPushButton("How to connect…")
+        self.guide_button.clicked.connect(self.setup_requested.emit)
+        form.addWidget(self.guide_button, 0, 3)
+        form.addWidget(self.token_error, 1, 2, 1, 2)
+        form.addWidget(self.pick_root, 2, 3)
+        form.addWidget(self.root_error, 3, 2, 1, 2)
+        layout.addWidget(library)
+        options = QGroupBox("Backup options")
+        options_form = QFormLayout(options)
+        options_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        self.include_cover = QCheckBox()
+        self.include_cover.setAccessibleName("Include cover art")
+        self.include_cover.setToolTip("Include cover art in new backups.")
         self.interval = QDoubleSpinBox()
         self.interval.setRange(0, 3600)
         self.interval.setDecimals(1)
         self.interval.setSuffix(" s")
+        self.interval.setToolTip("Minimum time between requests. Zero means no additional delay.")
         self.rate = QDoubleSpinBox()
         self.rate.setRange(0, 10000)
         self.rate.setDecimals(1)
         self.rate.setSuffix(" MiB/s")
         self.rate.setSpecialValueText("Unlimited")
-        self.interval.setToolTip("Minimum time between requests. Zero means no additional delay.")
-        form.addRow("Skip cover art", self.no_cover)
-        form.addRow("Request interval", self.interval)
-        form.addRow("Download limit", self.rate)
-        layout.addLayout(form)
+        width = max(self.interval.sizeHint().width(), self.rate.sizeHint().width())
+        self.interval.setMinimumWidth(width)
+        self.rate.setMinimumWidth(width)
+        options_form.addRow("Include cover art", self.include_cover)
+        options_form.addRow("Request interval", self.interval)
+        options_form.addRow("Download limit", self.rate)
+        layout.addWidget(options)
+        layout.addStretch()
+        self.save_error = self._error_label()
+        layout.addWidget(self.save_error)
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Apply | QDialogButtonBox.StandardButton.Cancel
         )
@@ -72,45 +196,158 @@ class BackupSettingsWindow(UtilityWindow):
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
         self._restore_inputs()
-        self.no_cover.toggled.connect(self._update_apply)
+        for control in (self.token, self.root_edit):
+            control.textChanged.connect(self._update_apply)
+        self.token.textChanged.connect(self._validate_token)
+        self.root_edit.textChanged.connect(lambda: self.root_error.clear())
+        self.include_cover.toggled.connect(self._update_apply)
         self.interval.valueChanged.connect(self._update_apply)
         self.rate.valueChanged.connect(self._update_apply)
-        self._editable = True
         self._update_apply()
-        self.resize(390, 180)
+        self._validate_token()
+        self.setMinimumWidth(650)
+        self.resize(780, 370)
+
+    @staticmethod
+    def _error_label():
+        label = QLabel()
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        palette = label.palette()
+        dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
+        palette.setColor(QPalette.ColorRole.WindowText, QColor("#ff8078" if dark else "#b42318"))
+        label.setPalette(palette)
+        return label
+
+    def _pick_root(self):
+        path = QFileDialog.getExistingDirectory(self, "Choose backup folder", self.root_edit.text())
+        if path:
+            self.root_edit.setText(path)
 
     def _restore_inputs(self):
-        self.no_cover.setChecked(self.applied.no_cover)
+        self.token.setText(self.applied.token)
+        self.root_edit.setText(str(self.applied.root))
+        self.include_cover.setChecked(self.applied.include_cover)
         self.interval.setValue(self.applied.interval)
         self.rate.setValue(self.applied.rate)
 
-    def present(self):
-        if not self.isVisible():
-            self._restore_inputs()
-        super().present()
-
-    def apply(self):
-        self.applied = BackupSettings(self.no_cover.isChecked(), self.interval.value(), self.rate.value())
+    def restore_preferences(self, root, token, include_cover):
+        """Adopt restored values without overwriting a draft already being edited."""
+        token_dirty = self.token.text() != self.applied.token
+        root_dirty = self.root_edit.text() != str(self.applied.root)
+        cover_dirty = self.include_cover.isChecked() != self.applied.include_cover
+        self.applied = replace(self.applied, root=root, token=token, include_cover=include_cover)
+        if not token_dirty:
+            self.token.setText(token)
+        if not root_dirty:
+            self.root_edit.setText(str(root))
+        if not cover_dirty:
+            self.include_cover.setChecked(include_cover)
         self._update_apply()
 
+    def apply(self):
+        if not self._editable:
+            return
+        self.token_error.clear()
+        self.root_error.clear()
+        text = self.token.text().strip()
+        try:
+            token = validate_session_token(text) if text else ""
+        except ValueError:
+            self._validate_token()
+            self.token.setFocus()
+            return
+        try:
+            path = self.root_edit.text().strip()
+            if not path:
+                raise ValueError("Choose a backup folder.")
+            root = Path(path).expanduser().absolute()
+            ancestor = root
+            while not ancestor.exists() and ancestor.parent != ancestor:
+                ancestor = ancestor.parent
+            if not ancestor.is_dir():
+                raise ValueError("Choose a folder, not a file.")
+            if not os.access(ancestor, os.W_OK | os.X_OK):
+                raise ValueError("This folder is not writable. Choose another folder.")
+            draft = BackupSettings(
+                root, token, self.include_cover.isChecked(), self.interval.value(), self.rate.value()
+            )
+            self._commit(draft)
+        except (BackupError, ValueError, OSError) as error:
+            self.root_error.setText(str(error))
+            return
+        previous = self.applied
+        self.applied = draft
+        self._restore_inputs()
+        self._update_apply()
+        self.applied_changed.emit(previous, draft)
+
     def _update_apply(self):
-        draft = BackupSettings(self.no_cover.isChecked(), self.interval.value(), self.rate.value())
+        changed = (
+            self.token.text() != self.applied.token
+            or self.root_edit.text() != str(self.applied.root)
+            or self.include_cover.isChecked() != self.applied.include_cover
+            or self.interval.value() != self.applied.interval
+            or self.rate.value() != self.applied.rate
+        )
         for button in (QDialogButtonBox.StandardButton.Apply, QDialogButtonBox.StandardButton.Cancel):
-            self.buttons.button(button).setEnabled(self._editable and draft != self.applied)
+            self.buttons.button(button).setEnabled(self._editable and changed)
+
+    def _validate_token(self):
+        try:
+            validate_session_token(self.token.text())
+            valid, message = True, "Format looks valid. Apply, then Refresh Library to check access."
+        except ValueError as error:
+            valid, message = False, str(error)
+        rejected = (
+            self._authentication_failure == hashlib.sha256(self.token.text().strip().encode()).hexdigest()
+        )
+        if rejected:
+            valid, message = False, "Soundbooth rejected this session. Copy a new session cookie."
+        self.token_status.setText("✓" if valid else "✕")
+        palette = self.token_status.palette()
+        dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
+        color = ("#70d68c" if dark else "#237a3b") if valid else ("#ff8078" if dark else "#b42318")
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(color))
+        self.token_status.setPalette(palette)
+        self.token_status.setToolTip(message)
+        self.token_status.setAccessibleName(
+            "Session cookie rejected"
+            if rejected
+            else "Session cookie format valid"
+            if valid
+            else "Session cookie format invalid"
+        )
+        self.token_status.setAccessibleDescription(message)
+        if self.token_error.text():
+            self.token_error.clear()
+
+    def set_authentication_failure(self, fingerprint):
+        if fingerprint != self._authentication_failure:
+            self._authentication_failure = fingerprint
+            self._validate_token()
 
     def reject(self):
         self._restore_inputs()
+        self._update_apply()
         super().reject()
+
+    def closeEvent(self, event):
+        self._restore_inputs()
+        self._update_apply()
+        super().closeEvent(event)
 
     def set_editable(self, enabled):
         self._editable = enabled
-        for widget in (self.no_cover, self.interval, self.rate):
+        for widget in (
+            self.token,
+            self.root_edit,
+            self.pick_root,
+            self.include_cover,
+            self.interval,
+            self.rate,
+        ):
             widget.setEnabled(enabled)
-        self._update_apply()
-
-    def consume_cover_choice(self):
-        self.applied = replace(self.applied, no_cover=False)
-        self.no_cover.setChecked(False)
         self._update_apply()
 
 

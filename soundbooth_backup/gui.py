@@ -13,7 +13,7 @@ from PySide6.QtCore import (
     QStandardPaths,
     QByteArray,
 )
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -27,14 +27,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, __version__
-from .session import validate_session_token
 from .preferences import PreferencesStore, PreferencesSession, default_download_root
 from .errors import BackupError
 from .diagnostics import unexpected_failure
 
 
 from .gui_library import LibraryPane, size_text
-from .gui_windows import ActivityWindow
+from .gui_windows import ActivityWindow, ConnectionSetupWindow
 from .gui_notices import ThirdPartyNoticesWindow
 
 
@@ -49,9 +48,12 @@ class MainWindow(QMainWindow):
         self._settings_closed = False
         self._root_touched = False
         self._token_touched = False
+        self._cover_touched = False
         self._pending_close = False
         self._local_root = None
         self._local_error = ""
+        self._preference_error = ""
+        self._credential_error = ""
         self.setWindowTitle(APP_NAME)
         self.resize(1280, 900)
         self._build()
@@ -63,10 +65,7 @@ class MainWindow(QMainWindow):
         self.local_timer.setSingleShot(True)
         self.local_timer.setInterval(600)
         self.local_timer.timeout.connect(self._load_local_library)
-        self.library.root_edit.editingFinished.connect(self._commit_root)
-        self.library.root_edit.textEdited.connect(self._mark_root_edited)
-        self.library.token.textEdited.connect(self._mark_token_edited)
-        self.library.token.textChanged.connect(lambda: self.settings_timer.start())
+        self.library.settings_dialog.applied_changed.connect(self._settings_applied)
         self.library.table.header().sectionResized.connect(lambda: self.settings_timer.start())
         self.timer = QTimer(self)
         self.timer.setInterval(200)
@@ -79,9 +78,12 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(root)
         self.library = LibraryPane(self.controller, self._show_error, self._start_action)
         layout.addWidget(self.library, 1)
-        self.library.root_chosen.connect(self._root_chosen)
         self.activity_dialog = ActivityWindow(self)
+        self.connection_dialog = ConnectionSetupWindow(self)
+        self.connection_dialog.open_settings_requested.connect(self._open_connection_settings)
+        self.library.settings_dialog.setup_requested.connect(self.connection_dialog.present)
         self.notices_dialog = ThirdPartyNoticesWindow(self)
+        file_menu = self.menuBar().addMenu("&File")
         help_menu = self.menuBar().addMenu("&Help")
         self.notices_action = QAction("Third-party notices…", self)
         self.notices_action.setMenuRole(QAction.MenuRole.NoRole)
@@ -90,16 +92,34 @@ class MainWindow(QMainWindow):
         self.logs_action.setMenuRole(QAction.MenuRole.NoRole)
         self.logs_action.setToolTip("View recent logs.")
         self.logs_action.triggered.connect(self.activity_dialog.present)
+        self.setup_action = QAction("Connection Setup…", self)
+        self.setup_action.triggered.connect(self.connection_dialog.present)
+        help_menu.addAction(self.setup_action)
+        help_menu.addSeparator()
         help_menu.addAction(self.logs_action)
         help_menu.addAction(self.notices_action)
-        self.settings_button = QPushButton("Backup settings…")
-        self.settings_button.setToolTip("Edit backup settings")
-        self.settings_button.clicked.connect(self.library.settings_dialog.present)
-        for window in (self.activity_dialog, self.library.settings_dialog, self.notices_dialog):
+        self.refresh_action = QAction("Refresh Library", self)
+        self.refresh_action.setShortcuts(
+            QKeySequence.keyBindings(QKeySequence.StandardKey.Refresh) or [QKeySequence("Ctrl+R")]
+        )
+        self.refresh_action.triggered.connect(self.library.load_button.click)
+        self.refresh_action.setEnabled(self.library.load_button.isEnabled())
+        file_menu.addAction(self.refresh_action)
+        file_menu.addSeparator()
+        file_menu.addAction(self.library.open_folder_action)
+        file_menu.addAction(self.library.clear_cache_action)
+        file_menu.addSeparator()
+        self.settings_action = QAction("Backup Settings…", self)
+        self.settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
+        self.settings_action.setShortcuts(
+            QKeySequence.keyBindings(QKeySequence.StandardKey.Preferences) or [QKeySequence("Ctrl+,")]
+        )
+        self.settings_action.setToolTip("Edit backup settings")
+        self.settings_action.triggered.connect(self.library.settings_dialog.present)
+        file_menu.addAction(self.settings_action)
+        for window in self._utility_windows().values():
             window.geometry_changed.connect(lambda: self.settings_timer.start())
         footer = QHBoxLayout()
-        footer.addWidget(self.settings_button)
-        footer.addSpacing(12)
         self.status = QLabel("Ready")
         self.status.setAccessibleName("Task status")
         self.status.setWordWrap(True)
@@ -130,6 +150,10 @@ class MainWindow(QMainWindow):
         self.error_label.setWordWrap(True)
         layout.addWidget(self.error_label)
         self.setCentralWidget(root)
+
+    def _open_connection_settings(self):
+        self.library.settings_dialog.present()
+        self.library.token.setFocus()
 
     def _start_action(self):
         self._local_error = ""
@@ -207,6 +231,7 @@ class MainWindow(QMainWindow):
             self.progress_label.setText(state.phase if state.busy else "Ready")
         self.cancel_button.setEnabled(state.busy)
         self.library.update_state(state, allow_details=not self._pending_close)
+        self.refresh_action.setEnabled(self.library.load_button.isEnabled())
         logs = state.logs + ((self._local_error,) if self._local_error else ())
         self.activity_dialog.set_entries(logs)
         if self._pending_close:
@@ -241,9 +266,8 @@ class MainWindow(QMainWindow):
             # Complete this close event rather than issuing a nested close().
         self.timer.stop()
         self.local_timer.stop()
-        self.library.settings_dialog.close()
-        self.activity_dialog.close()
-        self.notices_dialog.close()
+        for window in self._utility_windows().values():
+            window.close()
         self._close_settings()
         self.library.token.clear()
         self.controller.close()
@@ -270,46 +294,45 @@ class MainWindow(QMainWindow):
             if not self.preferences.restore.done():
                 return
             self._poll_settings()
-        text = self.library.token.text().strip()
-        try:
-            token = (validate_session_token(text) if text else "") if self._token_touched else None
-        except ValueError:
-            token = None  # An incomplete edit must not replace a previously saved session.
+        token = self.library.session_token() if self._token_touched else None
         self.preferences.schedule(
             str(self.controller.root),
             [self.library.table.columnWidth(i) for i in range(self.library.table.columnCount())],
             token,
             {name: window.saveGeometry() for name, window in self._utility_windows().items()},
+            self.library.settings_dialog.applied.include_cover,
         )
 
     def _utility_windows(self):
         return {
             "settings": self.library.settings_dialog,
+            "connection": self.connection_dialog,
             "activity": self.activity_dialog,
             "notices": self.notices_dialog,
         }
 
-    def _mark_root_edited(self, *_):
-        self._root_touched = True
-        self.library._update_file_actions()
+    def _settings_applied(self, previous, current):
+        self._root_touched |= previous.root != current.root
+        self._token_touched |= previous.token != current.token
+        self._cover_touched |= previous.include_cover != current.include_cover
+        if previous.root != current.root:
+            self._local_root = None
+            self._load_local_library()
+        self.refresh_action.setEnabled(self.library.load_button.isEnabled())
+        self.settings_timer.start()
 
-    def _root_chosen(self):
-        self._mark_root_edited()
-        self._commit_root()
-
-    def _commit_root(self):
-        try:
-            root = self.library.download_root()
-            if root != self.controller.root:
-                self.controller.change_root(root)
-                self._local_root = None
-                self._load_local_library()
-            self.settings_timer.start()
-        except (BackupError, ValueError, OSError) as error:
-            self._show_error(error)
-
-    def _mark_token_edited(self, *_):
-        self._token_touched = True
+    def _show_preference_warnings(self, warnings):
+        if warnings.credentials is not None:
+            self._credential_error = warnings.credentials
+            self.library.settings_dialog.token_error.setText(warnings.credentials)
+        message = " ".join(value for value in (warnings.settings, self._credential_error) if value)
+        if self._local_error == self._preference_error:
+            self._local_error = message
+        elif message:
+            self._local_error = message
+        self._preference_error = message
+        dialog = self.library.settings_dialog
+        dialog.save_error.setText(warnings.settings)
 
     def _poll_settings(self):
         if self.preferences is None or self._settings_closed:
@@ -320,10 +343,20 @@ class MainWindow(QMainWindow):
             self.preferences.restore = None
             root = settings.get("download_root")
             if not self._root_override and not self._root_touched and isinstance(root, str) and root:
-                self.library.root_edit.setText(root)
                 self.controller.change_root(Path(root).expanduser().absolute())
-            if not self._token_touched and token:
-                self.library.token.setText(token)
+            applied_token = self.library.session_token() if self._token_touched else token
+            applied_cover = (
+                self.library.settings_dialog.applied.include_cover
+                if self._cover_touched
+                else settings.get("include_cover_art", True)
+            )
+            self.library.settings_dialog.restore_preferences(
+                self.controller.root, applied_token, applied_cover
+            )
+            self.library._sync_settings()
+            self.refresh_action.setEnabled(self.library.load_button.isEnabled())
+            if not settings and not token and not self._token_touched:
+                QTimer.singleShot(0, self.connection_dialog.present)
             widths = settings.get("column_widths")
             if isinstance(widths, list) and len(widths) == 6:
                 widths = widths[:4] + widths[5:]
@@ -337,11 +370,10 @@ class MainWindow(QMainWindow):
                     value = geometries.get(name)
                     if not window.opened and isinstance(value, QByteArray) and value.size() <= 16384:
                         window.restoreGeometry(value)
-            if warning:
-                self._local_error = warning
+            self._show_preference_warnings(warning)
         warning = self.preferences.poll()
-        if warning:
-            self._local_error = warning
+        if warning is not None:
+            self._show_preference_warnings(warning)
 
     def _close_settings(self):
         if self.preferences is not None and not self._settings_closed:

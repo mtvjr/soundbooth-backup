@@ -1,8 +1,24 @@
 """Desktop preferences and OS credentials, separate from managed audio backups."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 import sys
+
+
+@dataclass(frozen=True)
+class PreferenceWarnings:
+    """Field-specific warnings; credentials=None means credential I/O was not attempted."""
+
+    settings: str = ""
+    credentials: str | None = None
+
+    @property
+    def message(self) -> str:
+        return " ".join(value for value in (self.settings, self.credentials) if value)
+
+    def __bool__(self) -> bool:
+        return bool(self.settings or self.credentials)
 
 
 def default_download_root(downloads: str | Path | None = None) -> Path:
@@ -64,20 +80,22 @@ class PreferencesStore:
             "download_root": settings.value("download_root", "", type=str),
             "column_widths": [int(width) for width in settings.value("column_widths", [], type=list)],
             "window_geometry": settings.value("window_geometry", {}),
+            "include_cover_art": settings.value("include_cover_art", True, type=bool),
         }
 
-    def load(self) -> tuple[dict, str, str]:
-        settings, token, warning = {}, "", ""
+    def load(self) -> tuple[dict, str, PreferenceWarnings]:
+        settings, token = {}, ""
+        settings_warning = credential_warning = ""
         try:
             settings = self._load_settings()
         except (OSError, ValueError, TypeError):
-            warning = "Saved settings could not be read; using defaults."
+            settings_warning = "Saved settings could not be read; using defaults."
         try:
             token = self.credentials.load()
             self._last_token = token
         except Exception:
-            warning += " Session could not be restored from the OS credential store."
-        return settings, token, warning.strip()
+            credential_warning = "Session could not be restored from the OS credential store."
+        return settings, token, PreferenceWarnings(settings_warning, credential_warning)
 
     def save(
         self,
@@ -85,32 +103,36 @@ class PreferencesStore:
         widths: list[int],
         token: str | None,
         windows: dict | None = None,
+        include_cover: bool = True,
         *,
         clear_token: bool = False,
-    ) -> str:
+    ) -> PreferenceWarnings:
         from PySide6.QtCore import QSettings
 
-        warning = ""
+        settings_warning = ""
+        credential_warning = None
         try:
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             settings = self._settings()
             settings.setValue("download_root", root)
             settings.setValue("column_widths", widths)
             settings.setValue("window_geometry", windows or {})
+            settings.setValue("include_cover_art", include_cover)
             settings.sync()
             if settings.status() != QSettings.Status.NoError:
-                warning = "Settings could not be saved."
+                settings_warning = "Settings could not be saved."
         except OSError:
-            warning = "Settings could not be saved."
+            settings_warning = "Settings could not be saved."
         if token is not None and token != self._last_token and (token or clear_token):
             try:
                 self.credentials.save(token)
                 self._last_token = token
+                credential_warning = ""
             except Exception:
-                warning += (
-                    " Session could not be saved to the OS credential store; it remains in memory only."
+                credential_warning = (
+                    "Session could not be saved to the OS credential store; it remains in memory only."
                 )
-        return warning.strip()
+        return PreferenceWarnings(settings_warning, credential_warning)
 
 
 class PreferencesSession:
@@ -119,15 +141,15 @@ class PreferencesSession:
     def __init__(self, store: PreferencesStore):
         self.store = store
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="desktop-preferences")
-        self.restore: Future[tuple[dict, str, str]] | None = self.executor.submit(store.load)
-        self.pending: tuple[str, list[int], str | None, dict | None] | None = None
-        self.active: Future[str] | None = None
+        self.restore: Future[tuple[dict, str, PreferenceWarnings]] | None = self.executor.submit(store.load)
+        self.pending: tuple[str, list[int], str | None, dict | None, bool] | None = None
+        self.active: Future[PreferenceWarnings] | None = None
 
-    def schedule(self, root, widths, token, windows=None):
-        self.pending = (root, widths, token, windows)
+    def schedule(self, root, widths, token, windows=None, include_cover=True):
+        self.pending = (root, widths, token, windows, include_cover)
 
-    def poll(self) -> str:
-        warning = ""
+    def poll(self) -> PreferenceWarnings | None:
+        warning = None
         if self.active is not None and self.active.done():
             warning = self.active.result()
             self.active = None
