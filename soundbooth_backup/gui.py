@@ -66,6 +66,7 @@ class MainWindow(QMainWindow):
         self.local_timer.setInterval(600)
         self.local_timer.timeout.connect(self._load_local_library)
         self.library.settings_dialog.applied_changed.connect(self._settings_applied)
+        self.library.group_expansion_changed.connect(lambda: self.settings_timer.start())
         self.library.table.header().sectionResized.connect(lambda: self.settings_timer.start())
         self.timer = QTimer(self)
         self.timer.setInterval(200)
@@ -302,6 +303,7 @@ class MainWindow(QMainWindow):
             token,
             {name: window.saveGeometry() for name, window in self._utility_windows().items()},
             self.library.settings_dialog.applied.include_cover,
+            self.library.saved_group_expansion(),
         )
 
     def _utility_windows(self):
@@ -358,6 +360,9 @@ class MainWindow(QMainWindow):
             self.refresh_action.setEnabled(self.library.load_button.isEnabled())
             if not settings and not token and not self._token_touched:
                 QTimer.singleShot(0, self.connection_dialog.present)
+            expansion = settings.get("group_expansion", [])
+            if isinstance(expansion, list):
+                self.library.restore_group_expansion(expansion)
             widths = settings.get("column_widths")
             if isinstance(widths, list) and len(widths) == self.library.table.columnCount():
                 for i, width in enumerate(widths):

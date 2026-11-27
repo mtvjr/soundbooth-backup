@@ -4,6 +4,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+import json
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class PreferencesStore:
             "column_widths": [int(width) for width in settings.value("column_widths", [], type=list)],
             "window_geometry": settings.value("window_geometry", {}),
             "include_cover_art": settings.value("include_cover_art", True, type=bool),
+            "group_expansion": json.loads(settings.value("group_expansion", "[]", type=str)),
         }
 
     def load(self) -> tuple[dict, str, PreferenceWarnings]:
@@ -104,6 +106,7 @@ class PreferencesStore:
         token: str | None,
         windows: dict | None = None,
         include_cover: bool = True,
+        group_expansion: list | None = None,
         *,
         clear_token: bool = False,
     ) -> PreferenceWarnings:
@@ -118,6 +121,7 @@ class PreferencesStore:
             settings.setValue("column_widths", widths)
             settings.setValue("window_geometry", windows or {})
             settings.setValue("include_cover_art", include_cover)
+            settings.setValue("group_expansion", json.dumps(group_expansion or [], ensure_ascii=False))
             settings.sync()
             if settings.status() != QSettings.Status.NoError:
                 settings_warning = "Settings could not be saved."
@@ -142,11 +146,11 @@ class PreferencesSession:
         self.store = store
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="desktop-preferences")
         self.restore: Future[tuple[dict, str, PreferenceWarnings]] | None = self.executor.submit(store.load)
-        self.pending: tuple[str, list[int], str | None, dict | None, bool] | None = None
+        self.pending: tuple[str, list[int], str | None, dict | None, bool, list | None] | None = None
         self.active: Future[PreferenceWarnings] | None = None
 
-    def schedule(self, root, widths, token, windows=None, include_cover=True):
-        self.pending = (root, widths, token, windows, include_cover)
+    def schedule(self, root, widths, token, windows=None, include_cover=True, group_expansion=None):
+        self.pending = (root, widths, token, windows, include_cover, group_expansion)
 
     def poll(self) -> PreferenceWarnings | None:
         warning = None

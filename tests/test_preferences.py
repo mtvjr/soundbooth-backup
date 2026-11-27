@@ -91,7 +91,14 @@ class PreferencesTests(unittest.TestCase):
         from PySide6.QtCore import QByteArray
 
         geometry = QByteArray(b"\x00\x01example geometry")
-        self.store.save("/books/雪", [36, 400], None, {"activity": geometry}, include_cover=False)
+        self.store.save(
+            "/books/雪",
+            [36, 400],
+            None,
+            {"activity": geometry},
+            include_cover=False,
+            group_expansion=[["Example Series", "Season 1", False]],
+        )
         code = """
 import json, sys
 from pathlib import Path
@@ -99,7 +106,10 @@ from unittest.mock import Mock
 from soundbooth_backup.preferences import PreferencesStore
 settings, _, warning = PreferencesStore(Path(sys.argv[1]), Mock()).load()
 assert not warning, warning
-print(json.dumps([settings["download_root"], settings["column_widths"], bytes(settings["window_geometry"]["activity"]).hex(), settings["include_cover_art"]]))
+print(json.dumps([settings["download_root"], settings["column_widths"], bytes(settings["window_geometry"]["activity"]).hex(), settings["include_cover_art"], settings["group_expansion"]]))
 """
         result = subprocess.check_output([sys.executable, "-c", code, str(self.directory)], text=True)
-        self.assertEqual(json.loads(result), ["/books/雪", [36, 400], bytes(geometry).hex(), False])
+        self.assertEqual(
+            json.loads(result),
+            ["/books/雪", [36, 400], bytes(geometry).hex(), False, [["Example Series", "Season 1", False]]],
+        )

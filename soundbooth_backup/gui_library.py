@@ -10,6 +10,7 @@ from PySide6.QtCore import (
     QSize,
     QLocale,
     QSignalBlocker,
+    Signal,
     QTimer,
     QUrl,
 )
@@ -92,8 +93,13 @@ def episode_ranges(ordinals):
     return ", ".join(labels)
 
 
+_GROUP_KEY_ROLE = Qt.ItemDataRole.UserRole + 3
+
+
 class LibraryPane(QWidget):
     """Library selection, progress cells, and metadata previews."""
+
+    group_expansion_changed = Signal()
 
     def __init__(self, controller, show_error, start_action, parent=None):
         super().__init__(parent)
@@ -108,6 +114,7 @@ class LibraryPane(QWidget):
         self._group_progress_widgets = {}
         self._group_members = {}
         self._selected_ids: set[str] = set()
+        self._group_expansion: dict[tuple[str, str], bool] = {}
         self._selection_timer = QTimer(self)
         self._selection_timer.setSingleShot(True)
         self._selection_timer.timeout.connect(self._update_selection_count)
@@ -169,6 +176,8 @@ class LibraryPane(QWidget):
         self.table.setColumnWidth(0, 420)
         for col, width in ((1, 180), (2, 100), (3, 100)):
             self.table.setColumnWidth(col, width)
+        self.table.itemExpanded.connect(lambda item: self._remember_expansion(item, True))
+        self.table.itemCollapsed.connect(lambda item: self._remember_expansion(item, False))
         self.table.itemChanged.connect(self._selection_changed)
         self.table.currentItemChanged.connect(self._highlight_changed)
         self.library_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -465,8 +474,9 @@ class LibraryPane(QWidget):
                     group.setToolTip(
                         0, f"{context}\nSelect all books in this season, including hidden books."
                     )
+                    group.setData(0, _GROUP_KEY_ROLE, key)
                     self.table.addTopLevelItem(group)
-                    group.setExpanded(True)
+                    group.setExpanded(self._group_expansion.get(key, True))
                     groups[key] = group
                     self._group_progress_widgets[key] = self._add_progress_cell(group, context)
                     self._group_members[key] = []
@@ -513,6 +523,40 @@ class LibraryPane(QWidget):
         self._update_selection_count()
         self._update_empty_state(state)
         self._highlight_changed()
+
+    def _remember_expansion(self, item, expanded):
+        if self._updating_table:
+            return
+        key = item.data(0, _GROUP_KEY_ROLE)
+        if key is not None:
+            self._group_expansion[tuple(key)] = expanded
+            self.group_expansion_changed.emit()
+
+    def saved_group_expansion(self):
+        return [
+            [series, season, expanded] for (series, season), expanded in sorted(self._group_expansion.items())
+        ]
+
+    def restore_group_expansion(self, records):
+        saved = {}
+        for record in records:
+            if (
+                isinstance(record, list)
+                and len(record) == 3
+                and isinstance(record[0], str)
+                and isinstance(record[1], str)
+                and isinstance(record[2], bool)
+            ):
+                saved[(record[0], record[1])] = record[2]
+        # Preserve any groups the user toggled while preferences were loading.
+        saved.update(self._group_expansion)
+        self._group_expansion = saved
+        with QSignalBlocker(self.table):
+            for index in range(self.table.topLevelItemCount()):
+                group = self.table.topLevelItem(index)
+                if group is not None:
+                    key = tuple(group.data(0, _GROUP_KEY_ROLE))
+                    group.setExpanded(self._group_expansion.get(key, True))
 
     def _highlighted_id(self):
         item = self.table.currentItem()

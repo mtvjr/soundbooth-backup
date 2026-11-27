@@ -1087,7 +1087,7 @@ class GuiTests(unittest.TestCase):
         self.window.library.table.setColumnWidth(1, 260)
         self.window._save_settings()
         self.assertEqual(preferences.schedule.call_args.args[1][1], 260)
-        self.assertEqual(len(preferences.schedule.call_args.args), 5)
+        self.assertEqual(len(preferences.schedule.call_args.args), 6)
 
     def test_pending_close_waits_for_idle_and_clears_token(self):
         self.window.library.token.setText("secret-to-clear")
@@ -1268,6 +1268,57 @@ class GuiTests(unittest.TestCase):
                 item.data(0, Qt.ItemDataRole.AccessibleTextRole),
                 ", ".join(filter(None, (item.text(0), expected))),
             )
+
+    def test_group_expansion_survives_rebuilds_and_a_new_window(self):
+        from unittest.mock import Mock
+        from soundbooth_backup.preferences import PreferencesStore, PreferencesSession
+
+        with tempfile.TemporaryDirectory() as temporary:
+            credentials = Mock()
+            credentials.load.return_value = ""
+            store = PreferencesStore(Path(temporary), credentials)
+            store.save(str(self.controller.root), [], None)
+            preferences = PreferencesSession(store)
+            preferences.restore.result()
+            self.window.preferences = preferences
+            self.window._poll_settings()
+            pane = self.window.library
+            pane._book_items["a"].parent().setExpanded(False)
+            self.assertTrue(self.window.settings_timer.isActive())
+            # A late preferences restore must not override a user's recent toggle.
+            pane.restore_group_expansion([["Series", "Season 1", True]])
+            self.assertFalse(pane._book_items["a"].parent().isExpanded())
+            self.controller.state = replace(
+                self.controller.state,
+                entries=(
+                    self.controller.state.entries[0].model_copy(update={"title": "Updated title"}),
+                    *self.controller.state.entries[1:],
+                ),
+            )
+            self.window._poll()
+            self.assertFalse(pane._book_items["a"].parent().isExpanded())
+            self.window.close()
+            self.assertEqual(store.load()[0]["group_expansion"], [["Series", "Season 1", False]])
+            restored = PreferencesSession(store)
+            restored.restore.result()
+            controller = FakeController()
+            controller.state = replace(
+                controller.state,
+                entries=(
+                    *controller.state.entries,
+                    LibraryEntry(id="new", title="New", series="New Series", season="Season 2"),
+                ),
+            )
+            window = MainWindow(controller, restored)
+            try:
+                self.assertFalse(window.library._book_items["a"].parent().isExpanded())
+                self.assertTrue(window.library._book_items["new"].parent().isExpanded())
+                window.library._book_items["a"].parent().setExpanded(True)
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+            self.assertEqual(store.load()[0]["group_expansion"], [["Series", "Season 1", True]])
 
     def test_library_prefetch_starts_without_highlighting_any_row(self):
         self.assertIsNone(self.window.library._highlighted_id())
