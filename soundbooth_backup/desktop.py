@@ -58,6 +58,7 @@ class DesktopState:
     authentication_failure: str | None = None
     authentication_verified: str | None = None
     download_rate: float = 0.0
+    library_loaded: bool = False
 
 
 class DesktopController:
@@ -88,6 +89,7 @@ class DesktopController:
         self._entries: tuple[LibraryEntry, ...] = ()
         self._outputs: tuple[str, ...] = ()
         self._logs: deque[str] = deque(maxlen=500)
+        self._library_loaded = False
         self._catalog_session: str | None = None
         self._secret = ""
         self._detail_id = ""
@@ -105,6 +107,7 @@ class DesktopController:
     def snapshot(self) -> DesktopState:
         with self._lock:
             return DesktopState(
+                library_loaded=self._library_loaded,
                 busy=self._busy,
                 phase=self._phase,
                 message=self._message,
@@ -225,6 +228,7 @@ class DesktopController:
                 self._set_inventory(local)
                 self._entries = tuple(entries)
                 self._catalog_session = session
+                self._library_loaded = session is not None
                 self._preview_key = None
                 self._refresh_synopses = True
                 self._preview_errors.clear()
@@ -606,6 +610,7 @@ class DesktopController:
             with self._lock:
                 self._entries = entries
                 self._catalog_session = session
+                self._library_loaded = session is not None
             local = self._read_local(root)
             with self._lock:
                 self._set_inventory(local)
@@ -615,6 +620,7 @@ class DesktopController:
                     by_id.setdefault(row.entry.id, row.entry)
                 self._entries = tuple(by_id.values())
                 self._catalog_session = session
+                self._library_loaded = session is not None
             message = (
                 f"Loaded {len(by_id)} saved library titles; "
                 f"{sum(row.audiobook is not None for row in local)} downloaded audiobook(s)."
@@ -633,6 +639,7 @@ class DesktopController:
             if self._busy:
                 raise OwnershipError("Wait for the active operation before changing folders.")
             self.root = root
+            self._library_loaded = False
             self._local_backups = ()
             self._book_progress = ()
             self._outputs = ()

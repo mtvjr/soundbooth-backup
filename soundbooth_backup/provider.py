@@ -64,10 +64,15 @@ def parse_library(html: str) -> list[LibraryEntry]:
             return resolve(records[key], seen | {key})
         return value
 
+    # Empty named collections are evidence of an empty library; an absent or
+    # unrecognized collection must still fail rather than silently erase purchases.
+    empty_collection = False
+    nonempty_collection = False
     visited: set[tuple[str, bool]] = set()
     collections = {"items", "books", "library", "ownedBooks", "owned", "libraryItems"}
 
     def walk(value, owned_context=False):
+        nonlocal empty_collection, nonempty_collection
         if owned_context and isinstance(value, str) and re.fullmatch(r"\$(?:L|@)[0-9a-f]+", value):
             resolve(value)
         if isinstance(value, str) and re.fullmatch(r"\$[0-9a-f]+", value):
@@ -113,6 +118,13 @@ def parse_library(html: str) -> list[LibraryEntry]:
                 # Recommendations/catalog subtrees never establish ownership.
                 if name in ("recommendations", "catalog", "suggestions"):
                     continue
+                if name in collections:
+                    collection = resolve(child)
+                    if isinstance(collection, list):
+                        empty_collection |= not collection
+                        nonempty_collection |= bool(collection)
+                    else:
+                        nonempty_collection = True
                 walk(child, owned_context or name in collections)
         elif isinstance(value, list):
             for child in value:
@@ -120,10 +132,10 @@ def parse_library(html: str) -> list[LibraryEntry]:
 
     for value in records.values():
         walk(value)
-    if not found:
+    if not found and not (empty_collection and not nonempty_collection):
         raise ProviderSchemaChanged(
             "Soundbooth returned a page without recognizable owned library records. "
-            "The session may be invalid or expired, the library may be empty, or the site format may have changed. "
+            "The session may be invalid or expired, or the site format may have changed. "
             "Sign in to Soundbooth, confirm your books appear in the player library, then copy a fresh "
             "__Secure-authjs.session-token cookie Value. Library completeness is unknown."
         )

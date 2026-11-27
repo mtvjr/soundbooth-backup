@@ -206,6 +206,19 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn("very-private-token", repr(state))
         self.assertEqual(client.call_args.args[0], "very-private-token")
 
+    def test_empty_library_is_saved_and_restored_as_loaded(self):
+        self.entries = []
+        state = self.load()
+        self.assertTrue(state.library_loaded)
+        self.assertEqual(state.entries, ())
+        self.assertIsNotNone(state.authentication_verified)
+        self.controller.refresh_local(self.root)
+        restored = self.wait_idle()
+        self.assertTrue(restored.library_loaded)
+        self.assertEqual(restored.entries, ())
+        self.controller.change_root(self.root / "other")
+        self.assertFalse(self.controller.snapshot().library_loaded)
+
     def test_local_library_restores_saved_catalog_without_network(self):
         self.load()
         fresh = DesktopController(self.root)

@@ -24,3 +24,6 @@ settings.ini.lock
 *.m4b
 *.m4a
 *.mp3
+
+# Local plans, notes, and other work that must not be committed.
+/local-work/

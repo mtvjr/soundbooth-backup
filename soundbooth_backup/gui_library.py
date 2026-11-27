@@ -1185,6 +1185,8 @@ class LibraryPane(QWidget):
             if state.entries
             else "Loading library…"
             if state.busy
+            else "No purchases yet. Refresh Library after adding books to your Soundbooth library."
+            if state.library_loaded
             else "Refresh Library to load your purchases."
             if self._token_valid
             else "Set your session cookie in Backup Settings, then choose Refresh Library."

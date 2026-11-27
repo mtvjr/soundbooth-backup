@@ -179,10 +179,18 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(ProviderSchemaChanged):
             parse_library('<script>self.__next_f.push(eval("evil"))</script>')
 
-    def test_empty_or_unrecognized_library_never_claims_success(self):
+    def test_recognized_empty_library(self):
+        for name in ("items", "books", "library", "ownedBooks", "owned", "libraryItems"):
+            with self.subTest(name=name):
+                self.assertEqual(parse_library(html([("0", {name: []})])), [])
+        self.assertEqual(parse_library(html([("0", {"items": "$a"}), ("a", [])])), [])
+
+    def test_unrecognized_library_never_claims_success(self):
         for content in (
             "<html>login</html>",
-            html([("0", {"items": []})]),
+            html([("0", {"items": None})]),
+            html([("0", {"items": [{"id": "x"}], "ownedBooks": []})]),
+            html([("0", {"recommendations": {"items": []}})]),
             html([("0", {"catalog": [{"id": "x", "title": "Unowned"}]})]),
         ):
             with self.assertRaises(ProviderSchemaChanged):

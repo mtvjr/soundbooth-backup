@@ -1060,6 +1060,11 @@ class GuiTests(unittest.TestCase):
         self.window._poll()
         self.assertIn("Refresh Library", pane.empty_message.text())
 
+    def test_loaded_empty_library_explains_no_purchases(self):
+        self.controller.state = replace(self.controller.state, entries=(), library_loaded=True)
+        self.window._poll()
+        self.assertIn("No purchases yet", self.window.library.empty_message.text())
+
     def test_rejected_session_and_applied_cover_choice_are_visible(self):
         import hashlib
 
