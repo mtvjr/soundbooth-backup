@@ -96,28 +96,40 @@ class MacCheckboxDelegate(QStyledItemDelegate):
         painter.drawPixmap(rect.topLeft(), image)
 
 
-SUBTITLE_ROLE = Qt.ItemDataRole.UserRole + 1
+EPISODE_ROLE = Qt.ItemDataRole.UserRole + 1
+AUTHOR_ROLE = Qt.ItemDataRole.UserRole + 2
 
 
-class TwoLineDelegate(MacCheckboxDelegate):
-    """Display primary and secondary text with Qt's style and native check interaction."""
+class TitleDelegate(MacCheckboxDelegate):
+    """Display a title and combined episode/author line with native tree interaction."""
 
-    def __init__(self, parent=None, *, bold_primary=True):
-        super().__init__(parent)
-        self.bold_primary = bold_primary
+    @staticmethod
+    def _fonts(font):
+        primary = QFont(font)
+        primary.setBold(True)
+        secondary = QFont(font)
+        secondary.setBold(False)
+        if secondary.pointSizeF() > 0:
+            secondary.setPointSizeF(max(9, secondary.pointSizeF() - 1))
+        return primary, secondary
 
     def sizeHint(self, option, index):
         view = QStyleOptionViewItem(option)
         self.initStyleOption(view, index)
         size = super().sizeHint(option, index)
-        return QSize(size.width(), max(size.height(), QFontMetrics(view.font).height() * 2 + 16))
+        primary, secondary = self._fonts(view.font)
+        height = QFontMetrics(primary).height() + QFontMetrics(secondary).height() + 16
+        return QSize(size.width(), max(size.height(), height))
 
     def paint(self, painter, option, index):
         view = QStyleOptionViewItem(option)
         self.initStyleOption(view, index)
         widget = view.widget
         style = widget.style() if widget is not None else QApplication.style()
-        rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, view, widget).adjusted(4, 0, -8, 0)
+        cover_gap = round(QFontMetrics(view.font).horizontalAdvance("M") / 2) if not view.icon.isNull() else 0
+        rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, view, widget).adjusted(
+            4 + cover_gap, 0, -8, 0
+        )
         title = view.text
         view.text = ""
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, view, painter, widget)
@@ -140,28 +152,23 @@ class TwoLineDelegate(MacCheckboxDelegate):
                     )
                 )
             )
-            font = QFont(view.font)
-            font.setBold(self.bold_primary)
-            painter.setFont(font)
-            line_height = painter.fontMetrics().height()
-            top = rect.center().y() - line_height
-            painter.setPen(foreground)
-            painter.drawText(
-                QRect(rect.x(), top, rect.width(), line_height),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                painter.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, max(0, rect.width())),
-            )
-            font.setBold(False)
-            font.setPointSizeF(max(9, font.pointSizeF() - 1))
-            painter.setFont(font)
-            painter.setPen(secondary)
-            painter.drawText(
-                QRect(rect.x(), top + line_height, rect.width(), line_height),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                painter.fontMetrics().elidedText(
-                    index.data(SUBTITLE_ROLE) or "", Qt.TextElideMode.ElideRight, max(0, rect.width())
-                ),
-            )
+            primary_font, secondary_font = self._fonts(view.font)
+            primary_height = QFontMetrics(primary_font).height()
+            secondary_height = QFontMetrics(secondary_font).height()
+            top = rect.y() + (rect.height() - primary_height - secondary_height) // 2
+            details = " · ".join(filter(None, (index.data(EPISODE_ROLE), index.data(AUTHOR_ROLE))))
+            for text, font, color, height in (
+                (title, primary_font, foreground, primary_height),
+                (details, secondary_font, secondary, secondary_height),
+            ):
+                painter.setFont(font)
+                painter.setPen(color)
+                painter.drawText(
+                    QRect(rect.x(), top, rect.width(), height),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, rect.width())),
+                )
+                top += height
         finally:
             painter.restore()
 

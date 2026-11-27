@@ -35,13 +35,14 @@ from PySide6.QtWidgets import (
 
 from .gui_details import MetadataPanel
 from .gui_windows import BackupSettingsWindow
+from .gui_thumbnails import CoverThumbnails
 from .network import NetworkSettings
 from .service import BookProgress, Options
 from .session import validate_session_token
 
 
 from .desktop import DesktopState
-from .qt_progress import SUBTITLE_ROLE, TwoLineDelegate, progress_indicator, group_progress
+from .qt_progress import EPISODE_ROLE, AUTHOR_ROLE, TitleDelegate, progress_indicator, group_progress
 
 
 def episode_sort_key(ordinal: str):
@@ -61,10 +62,8 @@ def season_number(season: str) -> str:
     return parts[1] if len(parts) == 2 and parts[0].casefold() == "season" else season
 
 
-def series_details(season: str, episodes: str, *, group: bool = False) -> str:
-    season_label = f"Season {season_number(season)}" if season.strip() else ""
-    episode_label = f"{'Episodes' if group else 'Episode'} {episodes}" if episodes.strip() else ""
-    return ", ".join(filter(None, (season_label, episode_label)))
+def episode_details(episodes: str, *, group: bool = False) -> str:
+    return f"{'Episodes' if group else 'Episode'} {episodes}" if episodes.strip() else ""
 
 
 def duration_text(seconds: float) -> str:
@@ -114,6 +113,7 @@ class LibraryPane(QWidget):
         self._selection_timer.timeout.connect(self._update_selection_count)
         self._last_entries = None
         self._detail_rendered = None
+        self.thumbnails = CoverThumbnails()
         self._build()
         self._sync_settings()
 
@@ -152,23 +152,22 @@ class LibraryPane(QWidget):
         box.addLayout(row)
 
         self.table = QTreeWidget()
-        self.table.setColumnCount(5)
-        self.table.setHeaderLabels(["Title", "Series", "Duration", "File Size", "Backup Progress"])
+        self.table.setColumnCount(4)
+        self.table.setHeaderLabels(["Title", "Backup Progress", "Duration", "File Size"])
         self.table.setAccessibleName("Library grouped by season")
         self.table.setSelectionBehavior(QTreeWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
         self.table.setUniformRowHeights(True)
-        self.table.setItemDelegateForColumn(0, TwoLineDelegate(self.table))
-        self.table.setItemDelegateForColumn(1, TwoLineDelegate(self.table, bold_primary=False))
+        self.table.setIconSize(QSize(36, 36))
+        self.table.setItemDelegateForColumn(0, TitleDelegate(self.table))
         self.table.setAlternatingRowColors(True)
         self.table.setMinimumHeight(280)
         self.table.setEditTriggers(QTreeWidget.EditTrigger.NoEditTriggers)
         self.table.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.header().setStretchLastSection(False)
         self.table.header().setMinimumSectionSize(24)
-        self.table.header().moveSection(4, 1)
-        self.table.setColumnWidth(0, 240)
-        for col, width in ((1, 170), (2, 90), (3, 80), (4, 160)):
+        self.table.setColumnWidth(0, 420)
+        for col, width in ((1, 180), (2, 100), (3, 100)):
             self.table.setColumnWidth(col, width)
         self.table.itemChanged.connect(self._selection_changed)
         self.table.currentItemChanged.connect(self._highlight_changed)
@@ -452,7 +451,7 @@ class LibraryPane(QWidget):
                 if key not in groups:
                     label = " — ".join(filter(None, (entry.series, entry.season or "Unspecified season")))
                     context = label
-                    group = QTreeWidgetItem([label, entry.series])
+                    group = QTreeWidgetItem([label])
                     font = group.font(0)
                     font.setBold(True)
                     group.setFont(0, font)
@@ -471,11 +470,9 @@ class LibraryPane(QWidget):
                     groups[key] = group
                     self._group_progress_widgets[key] = self._add_progress_cell(group, context)
                     self._group_members[key] = []
-                item = QTreeWidgetItem([entry.title, entry.series])
-                item.setData(0, SUBTITLE_ROLE, entry.author)
-                item.setData(
-                    0, Qt.ItemDataRole.AccessibleTextRole, f"{entry.title}, {entry.author}".rstrip(", ")
-                )
+                item = QTreeWidgetItem([entry.title])
+                item.setIcon(0, self.thumbnails.fallback)
+                self._set_title_details(item, episode_details(entry.ordinal), entry.author)
                 item.setFlags(
                     Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
                 )
@@ -483,8 +480,6 @@ class LibraryPane(QWidget):
                 item.setCheckState(
                     0, Qt.CheckState.Checked if entry.id in self._selected_ids else Qt.CheckState.Unchecked
                 )
-                item.setToolTip(0, "\n".join(filter(None, (entry.title, entry.author))))
-                self._set_series_details(item, series_details(entry.season, entry.ordinal))
                 groups[key].addChild(item)
                 self._book_items[entry.id] = item
                 self._group_members[key].append(entry.id)
@@ -493,14 +488,11 @@ class LibraryPane(QWidget):
                 self._step_indicators[entry.id] = indicators
             for key, group in groups.items():
                 label = ", ".join(sorted(filter(None, authors[key]), key=str.casefold))
-                group.setData(0, SUBTITLE_ROLE, label)
-                group.setData(
-                    0,
-                    Qt.ItemDataRole.AccessibleTextRole,
-                    ", ".join(filter(None, (key[0], key[1] or "Unspecified season", label))),
-                )
                 episode_label = episode_ranges(episodes[key])
-                self._set_series_details(group, series_details(key[1], episode_label, group=True))
+                self._set_title_details(group, episode_details(episode_label, group=True), label)
+                group.setToolTip(
+                    0, group.toolTip(0) + "\nSelect all books in this season, including hidden books."
+                )
             self._tree_entries = state.entries
         for entry in state.entries:
             item = self._book_items[entry.id]
@@ -526,10 +518,19 @@ class LibraryPane(QWidget):
         item = self.table.currentItem()
         return item.data(0, Qt.ItemDataRole.UserRole) if item else None
 
-    def _set_series_details(self, item, subtitle):
-        item.setData(1, SUBTITLE_ROLE, subtitle)
-        item.setData(1, Qt.ItemDataRole.AccessibleTextRole, ", ".join(filter(None, (item.text(1), subtitle))))
-        item.setToolTip(1, "\n".join(filter(None, (item.text(1), subtitle))))
+    def _set_title_details(self, item, episodes, authors):
+        item.setData(0, EPISODE_ROLE, episodes)
+        item.setData(0, AUTHOR_ROLE, authors)
+        lines = tuple(filter(None, (item.text(0), episodes, authors)))
+        item.setData(0, Qt.ItemDataRole.AccessibleTextRole, ", ".join(lines))
+        item.setToolTip(0, "\n".join(lines))
+
+    def _render_covers(self, state):
+        icons = self.thumbnails.update(self.download_root(), state.entries, state.cover_versions)
+        for book_id, item in self._book_items.items():
+            icon = icons.get(book_id, self.thumbnails.fallback)
+            if item.icon(0).cacheKey() != icon.cacheKey():
+                item.setIcon(0, icon)
 
     def _render_metrics(self, state):
         durations = dict(state.durations)
@@ -599,7 +600,7 @@ class LibraryPane(QWidget):
         layout.addLayout(status_row)
         layout.addLayout(progress_row)
         layout.addStretch()
-        self.table.setItemWidget(item, 4, cell)
+        self.table.setItemWidget(item, 1, cell)
         return (bar, counter), (icon, stage)
 
     def _render_progress_cell(self, widgets, indicators, row, *, running=False):
@@ -832,6 +833,7 @@ class LibraryPane(QWidget):
             self._selected_ids.intersection_update(entry.id for entry in state.entries)
             self._render_library()
         self._render_metrics(state)
+        self._render_covers(state)
         self._update_empty_state(state)
         progress_by_id = {row.entry.id: row.progress for row in state.local_backups}
         progress_by_id.update({row.book_id: row for row in state.book_progress})

@@ -298,9 +298,11 @@ class DesktopTests(unittest.TestCase):
                 )
         self.assertEqual(len(self.controller._detail_cache), 16)
         self.assertEqual(len(self.controller.snapshot().durations), 20)
+        self.assertEqual(len(self.controller.snapshot().cover_versions), 20)
         self.assertEqual(dict(self.controller.snapshot().durations)["book0"], 60)
         self.controller.change_root(self.controller.root / "other")
         self.assertEqual(self.controller.snapshot().durations, ())
+        self.assertEqual(self.controller.snapshot().cover_versions, ())
 
     def test_revisited_preview_uses_cached_metadata_and_cover_without_network(self):
         self.load()

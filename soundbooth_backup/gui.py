@@ -271,6 +271,7 @@ class MainWindow(QMainWindow):
         self._close_settings()
         self.library.token.clear()
         self.controller.close()
+        self.library.thumbnails.close()
         event.accept()
 
     def _load_local_library(self):
@@ -358,8 +359,6 @@ class MainWindow(QMainWindow):
             if not settings and not token and not self._token_touched:
                 QTimer.singleShot(0, self.connection_dialog.present)
             widths = settings.get("column_widths")
-            if isinstance(widths, list) and len(widths) == 6:
-                widths = widths[:4] + widths[5:]
             if isinstance(widths, list) and len(widths) == self.library.table.columnCount():
                 for i, width in enumerate(widths):
                     if type(width) is int and 24 <= width <= 3000:
@@ -424,6 +423,7 @@ def launch(
     finally:
         # Native application Quit may bypass a window close event.
         controller.shutdown()
+        window.library.thumbnails.close()
         window._close_settings()
         window.library.token.clear()
         window.timer.stop()

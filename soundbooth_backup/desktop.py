@@ -46,6 +46,7 @@ class DesktopState:
     detail_id: str = ""
     detail_book: Book | None = None
     detail_cover: bytes = b""
+    cover_versions: tuple[tuple[str, str], ...] = ()
     detail_error: str = ""
     book_progress: tuple[BookProgress, ...] = ()
     local_backups: tuple[LocalBackup, ...] = ()
@@ -92,6 +93,7 @@ class DesktopController:
         self._detail_error = ""
         self._detail_cache: OrderedDict[str, tuple[Book, bytes]] = OrderedDict()
         self._durations: dict[str, float] = {}
+        self._cover_versions: dict[str, str] = {}
         self._authentication_failure: str | None = None
         self._authentication_verified: str | None = None
         self._book_progress: tuple[BookProgress, ...] = ()
@@ -110,6 +112,7 @@ class DesktopController:
                 detail_id=self._detail_id,
                 detail_book=self._detail_book,
                 detail_cover=self._detail_cover,
+                cover_versions=tuple(self._cover_versions.items()),
                 detail_error=self._detail_error,
                 book_progress=self._book_progress,
                 local_backups=self._local_backups,
@@ -222,6 +225,7 @@ class DesktopController:
                 self._preview_key = None
                 self._preview_errors.clear()
                 self._detail_cache.clear()
+                self._cover_versions.clear()
                 self._detail_id, self._detail_book, self._detail_cover = "", None, b""
                 self._detail_error = ""
             return f"Loaded {len(entries)} titles. Library completeness is unknown; check your selection."
@@ -432,6 +436,7 @@ class DesktopController:
     def _cache_preview(self, book_id: str, book: Book, artwork: bytes) -> None:
         """Called under the controller lock after successful local or online loading."""
         self._detail_cache[book_id] = (book, artwork)
+        self._cover_versions[book_id] = hashlib.sha256(artwork).hexdigest() if artwork else ""
         self._durations[book_id] = sum(chapter.duration_seconds for chapter in book.chapters)
         self._detail_cache.move_to_end(book_id)
         while (
@@ -596,6 +601,7 @@ class DesktopController:
             self._outputs = ()
             self._detail_cache.clear()
             self._durations.clear()
+            self._cover_versions.clear()
             self._preview_errors.clear()
             self._preview_key = None
             self._preview_message = ""

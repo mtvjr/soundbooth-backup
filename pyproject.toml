@@ -42,4 +42,4 @@ check_untyped_defs = true
 attributions = ["pip-licenses==5.5.5", "packaging>=25"]
 
 [tool.setuptools.package-data]
-soundbooth_backup = ["third_party/*.json", "third_party/*.txt", "third_party/licenses/*.txt", "third_party/notices/*.txt"]
+soundbooth_backup = ["assets/*.svg", "third_party/*.json", "third_party/*.txt", "third_party/licenses/*.txt", "third_party/notices/*.txt"]

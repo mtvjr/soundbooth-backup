@@ -953,7 +953,7 @@ class GuiTests(unittest.TestCase):
         pane = self.window.library
         group = pane.table.topLevelItem(0)
         self.assertEqual(group.text(0), "Series — Season 1")
-        self.assertIn("Series, Season 1", group.data(0, Qt.ItemDataRole.AccessibleTextRole))
+        self.assertIn("Series — Season 1", group.data(0, Qt.ItemDataRole.AccessibleTextRole))
         self.assertIn("Series", group.toolTip(0))
         count = pane.selection_count.mapTo(self.window, pane.selection_count.rect().center())
         verify = pane.verify_button.mapTo(self.window, pane.verify_button.rect().center())
@@ -985,7 +985,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(stage_label.text(), "Downloading")
         self.assertFalse(icon.pixmap().isNull())
         self.assertEqual(stage_label.toolTip(), "download, verify")
-        self.assertEqual(self.window.library.table.headerItem().text(4), "Backup Progress")
+        self.assertEqual(self.window.library.table.headerItem().text(1), "Backup Progress")
         self.window.library.search.setText("Beta")
         self.window.library._book_items["b"].setCheckState(0, Qt.CheckState.Checked)
         self.app.processEvents()
@@ -1084,9 +1084,9 @@ class GuiTests(unittest.TestCase):
         preferences.restore = None
         preferences.poll.return_value = None
         self.window.preferences = preferences
-        self.window.library.table.setColumnWidth(4, 260)
+        self.window.library.table.setColumnWidth(1, 260)
         self.window._save_settings()
-        self.assertEqual(preferences.schedule.call_args.args[1][-1], 260)
+        self.assertEqual(preferences.schedule.call_args.args[1][1], 260)
         self.assertEqual(len(preferences.schedule.call_args.args), 5)
 
     def test_pending_close_waits_for_idle_and_clears_token(self):
@@ -1115,7 +1115,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.window.error_label.textFormat(), Qt.TextFormat.PlainText)
 
     def test_authors_appear_below_titles_and_group_authors_are_distinct(self):
-        from soundbooth_backup.qt_progress import SUBTITLE_ROLE, TwoLineDelegate
+        from soundbooth_backup.qt_progress import AUTHOR_ROLE, TitleDelegate
 
         self.controller.state = replace(
             self.controller.state,
@@ -1127,14 +1127,88 @@ class GuiTests(unittest.TestCase):
         )
         self.window._poll()
         group = self.window.library.table.topLevelItem(0)
-        self.assertEqual(group.data(0, SUBTITLE_ROLE), "Author 1, Author 2")
+        self.assertEqual(group.data(0, AUTHOR_ROLE), "Author 1, Author 2")
         self.assertIn("Author 1, Author 2", group.data(0, Qt.ItemDataRole.AccessibleTextRole))
         item = self.window.library._book_items["a"]
-        self.assertEqual(item.data(0, SUBTITLE_ROLE), "Author 2")
+        self.assertEqual(item.data(0, AUTHOR_ROLE), "Author 2")
         self.assertEqual(item.toolTip(0), "A\nAuthor 2")
         self.assertEqual(item.data(0, Qt.ItemDataRole.AccessibleTextRole), "A, Author 2")
-        self.assertIsInstance(self.window.library.table.itemDelegateForColumn(0), TwoLineDelegate)
-        self.assertNotIn("Author", [self.window.library.table.headerItem().text(i) for i in range(5)])
+        self.assertIsInstance(self.window.library.table.itemDelegateForColumn(0), TitleDelegate)
+        self.assertNotIn("Author", [self.window.library.table.headerItem().text(i) for i in range(4)])
+
+    def test_square_covers_load_off_thread_and_reuse_icons_with_book_fallback(self):
+        import hashlib
+        import threading
+        from PySide6.QtCore import QBuffer, QIODevice, QSize
+        from PySide6.QtGui import QImage, QColor, QPainter
+        from PySide6.QtTest import QTest
+        from soundbooth_backup.gui_thumbnails import _read_thumbnail
+        from soundbooth_backup.previews import Preview, PreviewCache
+
+        pane = self.window.library
+        fallback = pane.thumbnails.fallback
+        self.assertFalse(fallback.pixmap(QSize(36, 36)).isNull())
+        self.assertEqual(pane.table.iconSize(), QSize(36, 36))
+        image = QImage(120, 60, QImage.Format.Format_RGB32)
+        image.fill(QColor("green"))
+        painter = QPainter(image)
+        painter.fillRect(0, 0, 20, 60, QColor("red"))
+        painter.fillRect(100, 0, 20, 60, QColor("blue"))
+        painter.end()
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        data = bytes(buffer.data())
+        digest = hashlib.sha256(data).hexdigest()
+        entry = self.controller.state.entries[0]
+        book = Book(
+            id=entry.id, title=entry.title, chapters=(Chapter(id="c", title="Scene", duration_seconds=1),)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = PreviewCache(root)
+            cache.save(entry, Preview(book, data))
+            thumbnail = _read_thumbnail(root, entry, digest)
+            self.assertEqual(thumbnail.size(), QSize(128, 128))
+            for x, y in ((0, 0), (127, 0), (0, 127), (127, 127)):
+                self.assertEqual(thumbnail.pixelColor(x, y), QColor("green"))
+            self.controller.change_root(root)
+            pane.settings_dialog.restore_preferences(root, "", True)
+            self.controller.state = replace(self.controller.state, cover_versions=((entry.id, digest),))
+            main_thread = threading.get_ident()
+            threads = []
+            original = PreviewCache.read
+
+            def read(cache, entry, **kwargs):
+                threads.append(threading.get_ident())
+                return original(cache, entry, **kwargs)
+
+            with patch("soundbooth_backup.gui_thumbnails.PreviewCache.read", side_effect=read, autospec=True):
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    self.window._poll()
+                    if pane._book_items[entry.id].icon(0).cacheKey() != fallback.cacheKey():
+                        break
+                    QTest.qWait(10)
+                self.assertTrue(threads)
+                self.assertNotIn(main_thread, threads)
+                icon_key = pane._book_items[entry.id].icon(0).cacheKey()
+                self.assertNotEqual(icon_key, fallback.cacheKey())
+                self.assertTrue(pane._book_items[entry.id].parent().icon(0).isNull())
+                self.assertEqual(pane._book_items["b"].icon(0).cacheKey(), fallback.cacheKey())
+                calls = len(threads)
+                pane.search.setText("Alpha")
+                self.window._poll()
+                self.assertEqual(pane._book_items[entry.id].icon(0).cacheKey(), icon_key)
+                self.assertEqual(len(threads), calls)
+            cache.save(entry, Preview(book, b"not an image"))
+            invalid_digest = hashlib.sha256(b"not an image").hexdigest()
+            self.assertTrue(_read_thumbnail(root, entry, invalid_digest).isNull())
+            self.controller.change_root(root / "other")
+            pane.settings_dialog.restore_preferences(self.controller.root, "", True)
+            self.controller.state = replace(self.controller.state, cover_versions=())
+            self.window._poll()
+            self.assertEqual(pane._book_items[entry.id].icon(0).cacheKey(), fallback.cacheKey())
 
     def test_progress_counter_and_bar_are_below_status(self):
         self.controller.state = replace(
@@ -1149,7 +1223,7 @@ class GuiTests(unittest.TestCase):
         pane = self.window.library
         bar, counter = pane._step_widgets["a"]
         _, status = pane._step_indicators["a"]
-        cell = pane.table.itemWidget(pane._book_items["a"], 4)
+        cell = pane.table.itemWidget(pane._book_items["a"], 1)
         self.assertGreater(
             counter.mapTo(cell, counter.rect().topLeft()).y(),
             status.mapTo(cell, status.rect().bottomLeft()).y(),
@@ -1158,7 +1232,7 @@ class GuiTests(unittest.TestCase):
             bar.mapTo(cell, bar.rect().center()).x(), counter.mapTo(cell, counter.rect().center()).x()
         )
 
-    def test_episode_column_and_group_ranges(self):
+    def test_episode_line_and_group_ranges(self):
         ordinals = ["10", "3", "1", "2", "4", "5", "6", "7", "8", "", "3", "Bonus"]
         self.controller.state = replace(
             self.controller.state,
@@ -1169,28 +1243,31 @@ class GuiTests(unittest.TestCase):
         )
         self.window._poll()
         tree = self.window.library.table
-        from soundbooth_backup.qt_progress import SUBTITLE_ROLE, TwoLineDelegate
+        from soundbooth_backup.qt_progress import EPISODE_ROLE, TitleDelegate
 
         self.assertEqual(
-            [tree.headerItem().text(i) for i in range(5)],
-            ["Title", "Series", "Duration", "File Size", "Backup Progress"],
+            [tree.headerItem().text(i) for i in range(4)],
+            ["Title", "Backup Progress", "Duration", "File Size"],
         )
-        self.assertIsInstance(tree.itemDelegateForColumn(1), TwoLineDelegate)
+        self.assertIsInstance(tree.itemDelegateForColumn(0), TitleDelegate)
         group = tree.topLevelItem(0)
-        self.assertEqual(group.data(1, SUBTITLE_ROLE), "Season 1, Episodes 1-8, 10, Bonus")
-        self.assertEqual(group.toolTip(1), "Series\nSeason 1, Episodes 1-8, 10, Bonus")
+        self.assertEqual(group.data(0, EPISODE_ROLE), "Episodes 1-8, 10, Bonus")
+        self.assertIn("Series — Season 1\nEpisodes 1-8, 10, Bonus", group.toolTip(0))
         self.assertEqual(
-            [group.child(i).data(1, SUBTITLE_ROLE) for i in range(group.childCount())],
+            [group.child(i).data(0, EPISODE_ROLE) for i in range(group.childCount())],
             [
-                f"Season 1, Episode {v}" if v else "Season 1"
+                f"Episode {v}" if v else ""
                 for v in ["1", "2", "3", "3", "4", "5", "6", "7", "8", "10", "Bonus", ""]
             ],
         )
         for i, value in enumerate(ordinals):
-            expected = f"Season 1, Episode {value}" if value else "Season 1"
+            expected = f"Episode {value}" if value else ""
             item = self.window.library._book_items[str(i)]
-            self.assertEqual(item.data(1, SUBTITLE_ROLE), expected)
-            self.assertEqual(item.data(1, Qt.ItemDataRole.AccessibleTextRole), f"Series, {expected}")
+            self.assertEqual(item.data(0, EPISODE_ROLE), expected)
+            self.assertEqual(
+                item.data(0, Qt.ItemDataRole.AccessibleTextRole),
+                ", ".join(filter(None, (item.text(0), expected))),
+            )
 
     def test_library_prefetch_starts_without_highlighting_any_row(self):
         self.assertIsNone(self.window.library._highlighted_id())
@@ -1552,7 +1629,7 @@ class GuiTests(unittest.TestCase):
             credentials = Mock()
             credentials.load.return_value = token_fixture()
             store = PreferencesStore(Path(folder), credentials)
-            store.save("/saved/downloads", [40, 420, 200, 100, 160], None, include_cover=False)
+            store.save("/saved/downloads", [40, 160, 200, 100], None, include_cover=False)
             session = PreferencesSession(store)
             session.restore.result()
             self.window.preferences = session
@@ -1775,12 +1852,12 @@ class GuiTests(unittest.TestCase):
         tree = self.window.library.table
         groups = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
         self.assertEqual(
-            [(group.text(1), group.data(1, Qt.ItemDataRole.UserRole + 1)) for group in groups],
+            [group.text(0) for group in groups],
             [
-                ("Alpha show", "Season 1"),
-                ("Alpha show", "Season 10"),
-                ("Alpha show", "Season 2"),
-                ("beta show", "Season 1"),
+                "Alpha show — Season 1",
+                "Alpha show — Season 10",
+                "Alpha show — Season 2",
+                "beta show — Season 1",
             ],
         )
         self.assertEqual(
