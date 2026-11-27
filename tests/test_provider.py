@@ -160,6 +160,17 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(ProviderSchemaChanged):
             parse_library(html([("0", {"items": [owned(), owned(title="conflict")]})]))
 
+    def test_unnumbered_resource_hints_do_not_break_owned_library_records(self):
+        hint = ':HL["/static/example.css","style"]\n'
+        chunks = (hint[:2], hint[2:])
+        hints = "".join(
+            "<script>self.__next_f.push(" + json.dumps([1, chunk]) + ")</script>" for chunk in chunks
+        )
+        entries = parse_library(hints + html([("0", {"items": [owned()]})]))
+        self.assertEqual([entry.id for entry in entries], ["b1"])
+        with self.assertRaisesRegex(ProviderSchemaChanged, "record boundary"):
+            parse_library(html([("", {"items": [owned()]})]))
+
     def test_malformed_model_and_wrapper_are_rejected(self):
         for content in ('0:{"items":[', "0:" + json.dumps({"items": [owned()]}) + "junk\n"):
             page = "<script>self.__next_f.push(" + json.dumps([1, content]) + ")</script>"

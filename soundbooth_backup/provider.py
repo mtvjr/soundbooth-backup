@@ -89,10 +89,14 @@ def parse_library(html: str) -> list[LibraryEntry]:
     decoder = json.JSONDecoder()
     offset = 0
     while offset < len(flight):
-        match = re.match(rb"([0-9a-f]+):", flight[offset:])
+        match = re.match(rb"([0-9a-f]*):", flight[offset:])
         if match is None:
             raise ProviderSchemaChanged("Invalid library record boundary")
         start = offset + match.end()
+        # React Flight resource hints can omit the record ID. Other rows still
+        # require an ID, including every model referenced by owned collections.
+        if not match[1] and flight[start : start + 1] != b"H":
+            raise ProviderSchemaChanged("Invalid library record boundary")
         if flight[start : start + 1] == b"T":
             header = re.match(rb"T([0-9a-f]+),", flight[start:])
             if header is None:
