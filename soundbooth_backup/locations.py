@@ -1,4 +1,4 @@
-"""Shared ownership for CLI and desktop operations on saved generations."""
+"""Shared ownership for CLI and desktop operations on saved backups."""
 
 from contextlib import nullcontext
 from pathlib import Path

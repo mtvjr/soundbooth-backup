@@ -151,7 +151,7 @@ class PreviewTests(unittest.TestCase):
                 raise ValueError("synthetic")
         self.assertIsNone(queue._owner)
 
-    def test_new_generation_invalidates_preview_without_discarding_saved_cover(self):
+    def test_changed_backup_metadata_invalidates_preview_without_discarding_cover(self):
         with tempfile.TemporaryDirectory() as directory:
             entry = LibraryEntry(id="book", title="Title")
             preview = Preview(
@@ -161,7 +161,10 @@ class PreviewTests(unittest.TestCase):
                 b"important-cover",
             )
             cache = PreviewCache(Path(directory))
-            cache.save(entry, preview, generation=Path("/old/manifest.json"))
-            self.assertEqual(cache.read(entry, generation=Path("/old/manifest.json")), preview)
-            self.assertIsNone(cache.read(entry, generation=Path("/new/manifest.json")))
+            manifest = Path(directory) / "manifest.json"
+            manifest.write_text("old backup metadata")
+            cache.save(entry, preview, backup=manifest)
+            self.assertEqual(cache.read(entry, backup=manifest), preview)
+            manifest.write_text("new backup metadata")
+            self.assertIsNone(cache.read(entry, backup=manifest))
             self.assertEqual(cache.read(entry).cover, b"important-cover")

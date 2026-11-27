@@ -489,7 +489,7 @@ class DesktopTests(unittest.TestCase):
         }
         store.lock.return_value.__enter__.return_value = store
         store.load_run.return_value = saved
-        store.completed_generation.return_value = Path("/completed/manifest.json")
+        store.completed_backup.return_value = Path("/completed/manifest.json")
         with (
             patch("soundbooth_backup.desktop.Store", return_value=store),
             patch("soundbooth_backup.desktop.read_inventory", return_value=()),

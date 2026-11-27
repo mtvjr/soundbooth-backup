@@ -28,19 +28,13 @@ class BackupLayout:
     @classmethod
     def from_manifest(cls, manifest_path: Path):
         path = Path(manifest_path).absolute()
-        if (
-            len(path.parents) < 5
-            or path.name != "manifest.json"
-            or path.parents[1].name != "generations"
-            or path.parents[3].name != "books"
-        ):
+        if path.name != "manifest.json" or len(path.parents) < 3 or path.parents[1].name != "books":
             raise IntegrityFailure("Managed manifest is outside its declared layout")
         try:
             identifier(path.parent.name)
-            identifier(path.parents[2].name)
         except ValueError as exc:
-            raise IntegrityFailure("Invalid managed manifest identity") from exc
-        return cls.from_storage(path.parents[4])
+            raise IntegrityFailure("Invalid managed book identity") from exc
+        return cls.from_storage(path.parents[2])
 
 
 def output_folder(manifest_path: Path) -> Path:

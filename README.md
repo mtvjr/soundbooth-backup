@@ -2,7 +2,7 @@
 
 Select titles from your Soundbooth library and create verified chaptered M4B audiobooks with metadata and cover art. Original chapter files are verified during the backup and reclaimed after the finished audiobook is safely published. This is a new application; it does not modify or migrate files produced by `download_soundbooth.py`.
 
-Downloads run one at a time while source verification and M4B encoding can overlap. SQLite records resumable work, captured assets are checksummed, and complete generations are published only after validation.
+Downloads run one at a time while source verification and M4B encoding can overlap. SQLite records resumable work, captured assets are checksummed, and completed audiobooks are published only after validation.
 
 ## Native Qt GUI
 
@@ -43,7 +43,7 @@ The **Backup Progress** column shows completed steps/total steps for each book, 
 
 Series/season groups roll up all participating books, including filtered or collapsed children. Any failure takes priority over active work; the hover text lists failed books first. Group rows do not add duplicate tasks to the overall counter. Book and group bars and step counts appear only for the active backup or a failed row. Once the run stops, successful rows retain their status text without a bar; failed rows keep their progress and error details. Browsing metadata later does not make old progress bars reappear.
 
-A new backup verifies and reuses an existing completed generation when its metadata, source descriptors, artwork policy, and encoding settings match and the finished M4B still matches its recorded size and SHA-256. Original chapter bytes are not required for reuse, even after cache cleanup. It shows **Checking**, then **Reused** with an information icon, without downloading or encoding again. Continuing a partly finished book reports **Completed** after it builds; files previously built by that same run also remain **Completed**. Back up selected uses one native QToolButton in MenuButtonPopup mode with a QAction for its primary command. The primary action is disabled when no checked book needs backup, while the native menu remains available for replacement. The arrow beside Back up selected remains available for downloaded checked books. Choose **Replace Backups 🗑️** to confirm a fresh replacement of all checked books, including completed ones. Each replacement starts with a counted Clear cache task before Fetch metadata; it removes that book’s existing generated files and audio cache while preserving library metadata, cover previews, and unrelated books. A completed clear task is retained across recovery and never reruns simply because the backup resumes. The replace/refresh request is not stored as a run setting. Existing files are removed before the new download succeeds, as the confirmation explains.
+A new backup verifies and reuses an existing completed backup when its metadata, source descriptors, artwork policy, and encoding settings match and the finished M4B still matches its recorded size and SHA-256. Original chapter bytes are not required for reuse, even after cache cleanup. It shows **Checking**, then **Reused** with an information icon, without downloading or encoding again. Continuing a partly finished book reports **Completed** after it builds; files previously built by that same run also remain **Completed**. Back up selected uses one native QToolButton in MenuButtonPopup mode with a QAction for its primary command. The primary action is disabled when no checked book needs backup, while the native menu remains available for replacement. The arrow beside Back up selected remains available for downloaded checked books. Choose **Replace Backups 🗑️** to confirm a fresh replacement of all checked books, including completed ones. Each replacement starts with a counted Clear cache task before Fetch metadata; it removes that book’s existing generated files and audio cache while preserving library metadata, cover previews, and unrelated books. A completed clear task is retained across recovery and never reruns simply because the backup resumes. The replace/refresh request is not stored as a run setting. Existing files are removed before the new download succeeds, as the confirmation explains.
 
 Choose **File → Backup Settings…** (the application menu on macOS) to edit the session cookie and backup folder; click Apply to activate and save changes. Cancel discards all edits. **Refresh Library** sits beside the library filter. **File → Open Downloads Folder** opens the current destination, and **File → Clear Cache** removes temporary data. **Help → Connection Setup…** and Settings’ **How to connect…** open the same modeless guide window. It has selectable, wrapping instructions in one scroll area, an Open Soundbooth button, and an Open Backup Settings button. Preferences opens Settings without changing its layout. The guide remembers its size and position and can stay open beside Settings and the browser. The app never collects a Soundbooth password. Settings and Refresh Library have platform keyboard shortcuts, with Ctrl+, and Ctrl+R fallbacks (Command on macOS).
 
@@ -127,9 +127,9 @@ The provider reads an undocumented player format. It rejects recognizable malfor
 
 ## What a backup contains
 
-Each completed generation has a versioned `manifest.json` and `audiobook.m4b`. The manifest records the book title, author, series, contributors, chapter order and labels, source identities and hashes, normalized frame counts, cover identity, and build settings/provenance. Fields are limited to what the provider exposes; missing credits or descriptions are not invented.
+Each book has one current M4B in the download folder and one `manifest.json` in its hidden book directory. No historical revisions or duplicate finished M4Bs are retained. The manifest records the book title, author, series, contributors, chapter order and labels, source identities and hashes, normalized frame counts, cover identity, and build settings/provenance. Fields are limited to what the provider exposes; missing credits or descriptions are not invented.
 
-Original MP3 bytes and normalized JPEG artwork are stored by SHA-256 in the managed asset store. Multiple generations may reference the same captured asset. The M4B embeds title/author tags, contributor credits, cover art, and chapter markers. It uses a continuous AAC encode targeting 192 kbps, stereo, 48 kHz; this is lossy conversion, while the source MP3 bytes are retained.
+Original MP3 bytes and normalized JPEG artwork are stored by SHA-256 in the managed asset store. Books and unfinished runs may share captured assets. The M4B embeds title/author tags, contributor credits, cover art, and chapter markers. It uses a continuous AAC encode targeting 192 kbps, stereo, 48 kHz; this is lossy conversion. Original chapter bytes are reclaimed after successful publication.
 
 Use `--bitrate 256` for another AAC target, `--no-cover` to explicitly omit artwork, or `--ffmpeg PATH --ffprobe PATH` for tools outside PATH. Supplied artwork that cannot be fetched/decoded prevents that title from publishing rather than silently disappearing.
 
@@ -139,28 +139,25 @@ A typical managed root:
 ~/Downloads/Soundbooth Theater/   # or your selected folder
   Author - Book title.m4b         # verified, independent listening copy
   .soundbooth/                    # hidden application storage
-    downloads.json               # filenames linked to generations by SHA-256
+    downloads.json               # current filenames linked to books by SHA-256
     state.sqlite3
     objects/<prefix>/<sha256>     # retained artwork and unfinished chapter cache
     previews/<book-id>/           # persistent metadata and cover previews
     library.json                 # all purchased titles, including unbacked seasons
     books/<book-id>/
-      CURRENT                    # current complete generation ID
-      generations/<generation-id>/
-        manifest.json
-        audiobook.m4b            # immutable recovery copy
+      manifest.json              # current book metadata, hashes, and provenance
     staging/                     # pending/recoverable work
     adoptions/                   # crash-recovery journals
     publications/                # crash-recovery journals
 ```
 
-Completed M4Bs appear directly in your selected folder after verification. Names use the metadata author and book title, with unsafe filename characters replaced. Existing unrelated or edited files are preserved; collisions receive a suffix. The hidden generation remains an independent recovery copy, so editing your listening copy cannot corrupt it. This uses additional disk space for the visible M4Bs.
+Completed M4Bs appear directly in your selected folder after verification. Names use the metadata author and book title, with unsafe filename characters replaced. Existing unrelated or edited files are preserved; collisions receive a suffix. Publication moves the verified file into this folder; hidden storage keeps no second finished M4B. A replacement becomes current before the unchanged prior file is removed. Externally edited files are preserved.
 
-On opening the app, changing download folders, refreshing the library, or beginning a backup, the app checks the current generations against their visible files by SHA-256 and size. Renaming an M4B within the folder (including changing extension capitalization) is supported: the app finds it by checksum and updates the hidden link. Missing or changed files are restored from the verified generation without overwriting edits. Moving a file outside the chosen folder is treated as missing. Older visible versions are preserved.
+On opening the app, changing download folders, refreshing the library, or beginning a backup, the app checks current backup metadata against the finished files by SHA-256 and size. Renaming an M4B within the folder (including changing extension capitalization) is supported: the app finds it by checksum and updates the hidden link. Missing or changed files are reported and can be downloaded again; there is no hidden recovery copy. Moving a file outside the chosen folder is treated as missing. Old managed revisions are not retained.
 
 Your existing application directory was updated once during development. The app uses the new layout directly; it does not include an old-layout migration system. The legacy `download_soundbooth.py` directory is unaffected. Preferences remain in OS app data and the session stays in the OS credential store. Restart the app after updating.
 
-The final **Cleanup** task removes temporary files for that book and reclaims its original chapter cache after publication. Cover art and descriptive/chapter metadata remain. Shared chapter bytes still needed by unfinished work are retained. Cleanup failure leaves the finished M4B intact and the run resumable; Back up selected retries unfinished cleanup without downloading or encoding again. Changing encoding settings after cleanup requires downloading the source chapters again. A visible M4B can be used directly in a listening library such as Audiobookshelf. New files embed the series/season as `show` (for example, `Example Series - Season 1`) and the book order as `episode_id`, both recognized by Audiobookshelf. Existing completed files are not automatically retagged; their frozen metadata stays unchanged. Preserve the entire selected folder, including `.soundbooth`, to preserve the saved library, metadata, covers, current/previous M4Bs, and resumable work.
+The final **Cleanup** task removes temporary files for that book and reclaims its original chapter cache after publication. Cover art and descriptive/chapter metadata remain. Shared chapter bytes still needed by unfinished work are retained. Cleanup failure leaves the finished M4B intact and the run resumable; Back up selected retries unfinished cleanup without downloading or encoding again. Changing encoding settings after cleanup requires downloading the source chapters again. A visible M4B can be used directly in a listening library such as Audiobookshelf. New files embed the series/season as `show` (for example, `Example Series - Season 1`) and the book order as `episode_id`, both recognized by Audiobookshelf. Existing completed files are not automatically retagged; their frozen metadata stays unchanged. Preserve the entire selected folder, including `.soundbooth`, to preserve the saved library, metadata, covers, current M4Bs, and resumable work.
 
 ## Pacing, concurrency, and disk limits
 
@@ -189,7 +186,7 @@ uv run --locked --extra gui soundbooth-backup status --root "./backups"
 uv run --locked --extra gui soundbooth-backup resume --clipboard --root "./backups" --run RUN_ID
 ```
 
-Status shows age and the bytes pinned by resumable work. Ctrl-C stops admission, cancels/reaps workers, and leaves completed generations available. Published titles in a partially successful run are verified and retained rather than rebuilt on resume. Verified sources and captured cover art are frozen per run, even if another backup later refreshes the same provider IDs.
+Status shows age and the bytes pinned by resumable work. Ctrl-C stops admission, cancels/reaps workers, and leaves completed backups available. Published titles in a partially successful run are verified and retained rather than rebuilt on resume. Verified sources and captured cover art are frozen per run, even if another backup later refreshes the same provider IDs.
 
 Default reuse proves local bytes still match their capture baseline; it does **not** prove Soundbooth still serves identical bytes. If no trustworthy provider revision/checksum exists, upstream freshness is explicitly unknown. `backup --refresh-sources` captures sources again for a new run. Resuming that run reuses what that run already captured; it does not continually refresh completed transfers.
 
@@ -197,10 +194,10 @@ Changed chapter identities/order or known source descriptors during URL refresh 
 
 ## Verify, export, and rebuild offline
 
-Verify a managed generation directory or its manifest:
+Verify a managed book directory or its manifest:
 
 ```bash
-uv run --locked --extra gui soundbooth-backup verify "/path/to/generation/manifest.json"
+uv run --locked --extra gui soundbooth-backup verify "/path/to/downloads/.soundbooth/books/BOOK_ID/manifest.json"
 ```
 
 Verify checks the finished M4B checksum, fully decodes its audio, and validates AAC format, embedded tags/artwork, chapter names/times, and duration against captured measurements. It does not need the original chapter cache. Full source verification is performed before a newly built M4B is published. A checksum protects against changes since capture, not independent publisher authenticity or malicious rewriting of both files and manifests.
@@ -211,13 +208,13 @@ Each chapter's decoded duration is compared with the provider's estimate. Differ
 
 The advanced archive export/rebuild utilities below require original assets to still be present (for example, a previously saved full archive). Normal backups reclaim those assets during Cleanup, so their M4B is the portable listening file; exporting a full source bundle after cleanup is unavailable.
 
-Export an existing full generation as a self-contained directory at a new destination:
+Export an existing full backup as a self-contained directory at a new destination:
 
 ```bash
 uv run --locked --extra gui soundbooth-backup export --root "./backups" --book BOOK_ID --to /path/to/portable-book
 ```
 
-You can choose `--generation GENERATION_ID` instead of the default `current`. Exports copy all referenced originals, cover art, M4B, metadata, and provenance, verify copied hashes, and install atomically without merging into an existing destination. Internal paths remain relative. Move the entire export directory as your portable backup.
+Exports copy all referenced originals, cover art, M4B, metadata, and provenance, verify copied hashes, and install atomically without merging into an existing destination. Internal paths remain relative. Move the entire export directory as your portable backup.
 
 Verify and rebuild a moved export without the original root/database or a Soundbooth login:
 
@@ -226,11 +223,11 @@ uv run --locked --extra gui soundbooth-backup verify /path/to/portable-book
 uv run --locked --extra gui soundbooth-backup build --from-export /path/to/portable-book --root /path/to/new-managed-root
 ```
 
-`build --from` also accepts a managed generation. It imports verified assets or reuses matching captures, then publishes a new generation. Failed offline builds use `resume --root ROOT --run RUN_ID` without a token. Keep the source bundle available until import/build has completed; a publication already finalized before interruption is recovered without needing the bundle again.
+`build --from` also accepts a managed backup. It imports verified assets or reuses matching captures, then replaces the current backup. Failed offline builds use `resume --root ROOT --run RUN_ID` without a token. Keep the source bundle available until import/build has completed; a publication already finalized before interruption is recovered without needing the bundle again.
 
 ## Retention and cleanup
 
-Per-book Cleanup automatically removes that book’s disposable working files and original chapter cache after its M4B is verified and published. Metadata, covers, completed M4Bs, and unfinished work’s required source bytes are retained. Separate historical-generation retention cleanup is explicit. The cleanup policy keeps current and previous successfully current generations, plus all sources and completed generations needed by resumable runs.
+Per-book Cleanup automatically removes that book’s disposable working files and original chapter cache after its M4B is verified and published. Metadata, covers, completed M4Bs, and unfinished work’s required source bytes are retained. General cleanup reclaims unreferenced assets and ended runs’ staging. It preserves the current backup and source bytes pinned by unfinished work; there is no generation-retention policy.
 
 ```bash
 uv run --locked --extra gui soundbooth-backup cleanup --root "./backups" --dry-run
@@ -243,7 +240,7 @@ To release abandoned work before explicit cleanup:
 uv run --locked --extra gui soundbooth-backup abandon --root "./backups" --run RUN_ID
 ```
 
-Abandonment releases resumability pins; it does not itself remove published generations. Lost/corrupt database state is reconstructed conservatively from artifacts, and cleanup is disabled when lost pending references cannot be established safely. A busy inherited audio-writer lock blocks mutation until the old writer has stopped; do not bypass it by deleting the lock file.
+Abandonment releases resumability pins; it does not itself remove completed backups. Lost/corrupt database state is reconstructed conservatively from artifacts, and cleanup is disabled when lost pending references cannot be established safely. A busy inherited audio-writer lock blocks mutation until the old writer has stopped; do not bypass it by deleting the lock file.
 
 ## Development and validation
 
@@ -262,7 +259,7 @@ Unexpected programming failures show a short error and emit stack locations to t
 
 The footer shows recent download throughput beside the overall task count, in KiB/s or MiB/s. It averages recent transferred bytes and hides when transfers are idle.
 
-If recovery bookkeeping was lost, automatic retention remains disabled to protect unfinished work. After resolving any reported file transactions or damaged CURRENT pointers, explicitly discard unfinished recovery state with:
+If recovery bookkeeping was lost, automatic cleanup remains disabled to protect unfinished work. After resolving any reported file transactions or damaged backup metadata, explicitly discard unfinished recovery state with:
 
 ```sh
 uv run --locked soundbooth-backup reset-recovery --root /path/to/downloads --discard-unfinished

@@ -19,16 +19,14 @@ class Candidate(FileEvidence):
 class DownloadRecord(FileEvidence):
     size: PositiveInt
     filename: NonEmptyText
-    generation_id: StableID
 
 
 class DeletionIntent(DomainValue):
     book_id: StableID
-    generations: Annotated[tuple[StableID, ...], Field(strict=False)]
     publications: Annotated[tuple[StableID, ...], Field(strict=False)]
     runs: Annotated[tuple[StableID, ...], Field(strict=False)]
     assets: Annotated[tuple[Checksum, ...], Field(strict=False)]
-    current_sha256: Checksum | None
+    manifest_sha256: Checksum | None
     download: DownloadRecord | None
     visible: FileEvidence | None
     preserve_run: StableID | None = None

@@ -346,7 +346,7 @@ class DesktopController:
                 if self.root != root or self._entries != entries:
                     return
                 entry = next_entry()
-                preview = cache.read(entry, generation=local.get(entry.id))
+                preview = cache.read(entry, backup=local.get(entry.id))
                 if preview is None and entry.id in local:
                     try:
                         path = local[entry.id]
@@ -362,7 +362,7 @@ class DesktopController:
                                 else b""
                             )
                             preview = Preview(value.book, artwork)
-                        cache.save(entry, preview, generation=path)
+                        cache.save(entry, preview, backup=path)
                     except (BackupError, OSError, ValueError):
                         pass
                 if preview is None or preview.cover_pending:
@@ -625,7 +625,7 @@ class DesktopController:
             source = Path(saved["settings"]["source_manifest"])
             destination = Store(root)
             with destination.lock():
-                if destination.completed_generation(run_id, saved["books"][0]["id"]):
+                if destination.completed_backup(run_id, saved["books"][0]["id"]):
                     result = rebuild(
                         destination, source, self._tools(options), options, self._emit, resume_id=run_id
                     )

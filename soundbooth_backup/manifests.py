@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .errors import IntegrityFailure
 from .layout import BackupLayout
+from .downloads import read_download_links, download_path
 from .models import Asset
 from .records import AudioRecord, Manifest
 from .filesystem import safe_path, check_file
@@ -32,7 +33,7 @@ def read_manifest(path: Path) -> Manifest:
 
 def managed_root(path, manifest: Manifest):
     layout = BackupLayout.from_manifest(path)
-    if path.parent.name != manifest.generation_id or path.parent.parent.parent.name != manifest.book.id:
+    if path.parent.name != manifest.book.id:
         raise IntegrityFailure("Managed manifest is outside its declared layout")
     root = layout.storage_root
     safe_path(root, path.relative_to(root).as_posix())
@@ -59,13 +60,29 @@ def resolve_asset(manifest_file: Path, asset: Asset) -> Path:
     return resolve_record(path, manifest, asset)
 
 
+def resolve_audio(path: Path, manifest: Manifest | None = None) -> Path:
+    """Resolve the sole finished file; book directories contain metadata only."""
+    path = manifest_path(path)
+    manifest = manifest if manifest is not None else read_manifest(path)
+    if manifest.representation == "portable":
+        return safe_path(path.parent, "audiobook.m4b")
+    managed_root(path, manifest)
+    layout = BackupLayout.from_manifest(path)
+    record = read_download_links(layout).get(manifest.book.id)
+    if record is None:
+        raise IntegrityFailure("Finished audiobook is not linked; reconcile the download folder")
+    if (record.sha256, record.size) != (manifest.audio.sha256, manifest.audio.size):
+        raise IntegrityFailure("Audiobook index differs from its manifest")
+    return download_path(layout, record)
+
+
 def verify_audiobook(
     manifest_file: Path, *, check: Callable[[Path, Asset | AudioRecord], None] | None = None
 ) -> Manifest:
     """Check the finished audiobook independently of source caches."""
     path = manifest_path(manifest_file)
     manifest = read_manifest(path)
-    (check or check_file)(safe_path(path.parent, manifest.audio.path), manifest.audio)
+    (check or check_file)(resolve_audio(path, manifest), manifest.audio)
     return manifest
 
 
@@ -77,5 +94,5 @@ def verify_files(
     check = check or check_file
     for asset in manifest.assets:
         check(resolve_record(path, manifest, asset), asset)
-    check(safe_path(path.parent, manifest.audio.path), manifest.audio)
+    check(resolve_audio(path, manifest), manifest.audio)
     return manifest

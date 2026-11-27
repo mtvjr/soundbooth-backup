@@ -19,7 +19,6 @@ from .models import (
 
 
 class AudioRecord(DomainValue):
-    path: Literal["audiobook.m4b"] = "audiobook.m4b"
     sha256: Checksum
     size: PositiveInt
 
@@ -39,7 +38,7 @@ def build_fingerprint(
 
 
 def check_contents(book: Book, sources: Sequence[Asset], cover: Asset | None, normalization: str) -> None:
-    """Cross-record rules for a generation's inputs, independent of its built audio."""
+    """Cross-record rules for a backup's inputs, independent of its built audio."""
     if len(sources) != len(book.chapters):
         raise ValueError("Incomplete chapter inventory")
     for chapter, source in zip(book.chapters, sources, strict=True):
@@ -64,9 +63,7 @@ class Manifest(DomainValue):
     audio: AudioRecord
     settings: AudioSettings
     normalization: NonEmptyText
-    generation_id: StableID
     run_id: StableID
-    previous_generation: StableID | None
     build_fingerprint: Checksum
     tools: dict[str, str] = Field(default_factory=dict)
 

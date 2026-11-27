@@ -13,7 +13,7 @@ from soundbooth_backup.models import AudioEvidence, Book, Chapter
 from soundbooth_backup.storage import Store
 from soundbooth_backup.filesystem import hash_file
 from soundbooth_backup.bundles import export_bundle
-from soundbooth_backup.manifests import read_manifest, resolve_asset, verify_files
+from soundbooth_backup.manifests import read_manifest, resolve_asset, resolve_audio, verify_files
 
 
 class Crash(BaseException):
@@ -21,20 +21,16 @@ class Crash(BaseException):
 
 
 class StorageTests(unittest.TestCase):
-    def test_damaged_old_generation_does_not_block_inventory_or_delete(self):
+    def test_damaged_current_audio_does_not_block_inventory_or_delete(self):
         from soundbooth_backup.inventory import read_inventory
         from soundbooth_backup.models import LibraryEntry
 
-        old, asset = self.ready()
+        path, _ = self.ready()
+        resolve_audio(path).write_bytes(b"damaged")
         with Store(self.root).lock() as store:
-            run = store.create_run([self.book], {})
-            current = self.publish(store, run, asset, b"new audiobook")
-            store.set_run_status(run, "Published")
-        (old.parent / "audiobook.m4b").write_bytes(b"damaged")
-        with Store(self.root).lock() as store:
-            self.assertEqual(read_inventory(store)[0].manifest, current)
+            self.assertEqual(read_inventory(store)[0].manifest, path)
             store.delete_selected([LibraryEntry(id=self.book.id, title=self.book.title)])
-            self.assertIsNone(store.current_manifest_path(self.book.id))
+            self.assertIsNone(store.manifest_path(self.book.id))
 
     def test_inventory_and_plain_reopen_do_not_hash_media(self):
         from soundbooth_backup.inventory import read_inventory
@@ -45,18 +41,20 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(len(read_inventory(store)), 1)
             self.assertEqual(hashing.call_count, 0)
 
-    def test_rebuild_replaces_unmodified_visible_copy_but_preserves_user_edits(self):
-        old, asset = self.ready()
+    def test_replacement_keeps_one_current_file_and_preserves_external_edits(self):
+        path, asset = self.ready()
         with Store(self.root).lock() as store:
-            visible = store.visible_audiobook(old)
+            original = store.visible_audiobook(path)
             run = store.create_run([self.book], {})
-            current = self.publish(store, run, asset, b"new audiobook")
-            self.assertEqual(store.visible_audiobook(current), visible)
+            replacement = self.publish(store, run, asset, b"new audiobook")
+            self.assertEqual(replacement, path)
+            self.assertFalse(original.exists())
             self.assertEqual(len(list(self.root.glob("*.m4b"))), 1)
-            visible.write_bytes(b"user edit")
+            edited = store.visible_audiobook(replacement)
+            edited.write_bytes(b"user edit")
             newer = self.publish(store, run, asset, b"another audiobook")
-            self.assertNotEqual(store.visible_audiobook(newer), visible)
-            self.assertEqual(visible.read_bytes(), b"user edit")
+            self.assertNotEqual(store.visible_audiobook(newer), edited)
+            self.assertEqual(edited.read_bytes(), b"user edit")
 
     def test_missing_publication_staging_is_terminal_and_retryable(self):
         with Store(self.root).lock() as store:
@@ -72,27 +70,6 @@ class StorageTests(unittest.TestCase):
         with Store(self.root).lock() as store:
             self.assertFalse(journal.exists())
             self.assertTrue(self.publish(store, run, asset).exists())
-
-    def test_missing_current_protection_clears_after_repair_but_lost_ledger_requires_acknowledgement(self):
-        path, _ = self.ready()
-        pointer = path.parent.parent.parent / "CURRENT"
-        pointer.unlink()
-        with Store(self.root).lock() as store:
-            self.assertIsNotNone(
-                store.db.execute("SELECT 1 FROM storage_meta WHERE key='cleanup_disabled'").fetchone()
-            )
-        pointer.write_text(path.parent.name + "\n")
-        with Store(self.root).lock() as store:
-            self.assertIsNone(
-                store.db.execute("SELECT 1 FROM storage_meta WHERE key='cleanup_disabled'").fetchone()
-            )
-            with store.db:
-                store.db.execute("INSERT INTO storage_meta VALUES('cleanup_disabled','lost run ledger')")
-            store.reconcile()
-            with self.assertRaises(StorageFailure):
-                store.cleanup()
-            store.reset_recovery()
-            store.cleanup()
 
     def test_split_recovers_without_duplicate_children_at_each_boundary(self):
         from soundbooth_backup.models import LibraryEntry
@@ -192,11 +169,12 @@ class StorageTests(unittest.TestCase):
                 store.update_evidence(asset, SimpleNamespace(frames=-1, normalization="version"))
             self.assertEqual(store.find_source(self.book.id, self.chapter).frames, asset.frames)
 
-    def test_user_files_are_named_verified_independent_copies_with_hidden_metadata(self):
+    def test_user_files_are_named_verified_single_copies_with_hidden_metadata(self):
         manifest, _ = self.ready()
         public = self.root / "An author - A book.m4b"
-        self.assertEqual(public.read_bytes(), (manifest.parent / "audiobook.m4b").read_bytes())
-        self.assertNotEqual(public.stat().st_ino, (manifest.parent / "audiobook.m4b").stat().st_ino)
+        self.assertEqual(public.read_bytes(), b"validated audiobook bytes")
+        self.assertFalse((manifest.parent / "audiobook.m4b").exists())
+        self.assertEqual(list(Store(self.root).root.rglob("*.m4b")), [])
         self.assertEqual({p.name for p in self.root.iterdir()}, {".soundbooth", public.name})
         with Store(self.root).lock(exclusive=False) as store:
             self.assertEqual(store.visible_audiobook(manifest), public)
@@ -209,7 +187,7 @@ class StorageTests(unittest.TestCase):
         manifest, _ = self.ready()
         renamed = self.root / "my renamed book.m4b"
         (self.root / "An author - A book.m4b").rename(renamed)
-        with patch("soundbooth_backup.storage.copy_file", side_effect=AssertionError("Should relink")):
+        with patch("soundbooth_backup.filesystem.copy_file", side_effect=AssertionError("Should relink")):
             with Store(self.root).lock() as store:
                 self.assertEqual(store.visible_audiobook(manifest), renamed)
         self.assertEqual(list(self.root.glob("*.m4b")), [renamed])
@@ -217,30 +195,30 @@ class StorageTests(unittest.TestCase):
     def test_missing_visible_index_is_rebuilt_from_checksums(self):
         manifest, _ = self.ready()
         (Store(self.root).root / "downloads.json").unlink()
-        with patch("soundbooth_backup.storage.copy_file", side_effect=AssertionError("Should relink")):
+        with patch("soundbooth_backup.filesystem.copy_file", side_effect=AssertionError("Should relink")):
             with Store(self.root).lock() as store:
                 self.assertTrue(store.visible_audiobook(manifest).exists())
 
-    def test_insufficient_space_preserves_generation_and_recovers_later(self):
+    def test_missing_finished_file_is_reported_without_recreating_it(self):
         manifest, _ = self.ready()
         (self.root / "An author - A book.m4b").unlink()
-        with patch("soundbooth_backup.storage.shutil.disk_usage") as usage:
-            usage.return_value.free = 0
-            with Store(self.root).lock() as store:
-                self.assertTrue(any("free space" in warning for warning in store.warnings))
-        self.assertTrue((manifest.parent / "audiobook.m4b").exists())
         with Store(self.root).lock() as store:
-            self.assertTrue(store.visible_audiobook(manifest).exists())
+            self.assertTrue(any("missing or modified" in warning for warning in store.warnings))
+            with self.assertRaises(IntegrityFailure):
+                store.visible_audiobook(manifest)
+        self.assertFalse((manifest.parent / "audiobook.m4b").exists())
+        self.assertEqual(list(self.root.glob("*.m4b")), [])
 
-    def test_edited_user_file_is_preserved_and_verified_copy_restored(self):
+    def test_edited_user_file_is_preserved_and_reported_as_changed(self):
         manifest, _ = self.ready()
         original = self.root / "An author - A book.m4b"
         original.write_bytes(b"user modification")
         with Store(self.root).lock() as store:
-            restored = store.visible_audiobook(manifest)
-        self.assertNotEqual(original, restored)
+            self.assertTrue(any("missing or modified" in warning for warning in store.warnings))
+            with self.assertRaises(IntegrityFailure):
+                store.visible_audiobook(manifest)
         self.assertEqual(original.read_bytes(), b"user modification")
-        self.assertEqual(restored.read_bytes(), (manifest.parent / "audiobook.m4b").read_bytes())
+        self.assertEqual(list(self.root.glob("*.m4b")), [original])
 
     def test_unrelated_filename_collision_is_never_overwritten(self):
         self.root.mkdir()
@@ -425,8 +403,9 @@ class StorageTests(unittest.TestCase):
             scratch.write_bytes(b"original mp3 bytes")
             source_inode = scratch.stat().st_ino
             with (
-                patch("soundbooth_backup.storage.copy_file", side_effect=AssertionError("unexpected copy")),
-                patch.object(store, "expose_audiobook"),
+                patch(
+                    "soundbooth_backup.filesystem.copy_file", side_effect=AssertionError("unexpected copy")
+                ),
             ):
                 asset = store.adopt(scratch, "b1", self.chapter, "source", self.evidence, run)
                 self.assertEqual(store.asset_path(asset).stat().st_ino, source_inode)
@@ -439,12 +418,13 @@ class StorageTests(unittest.TestCase):
                     self.book, [asset], None, output, AudioSettings(), run, self.evidence.normalization
                 )
                 self.assertFalse(output.exists())
-                installed = manifest.parent / "audiobook.m4b"
+                installed = resolve_audio(manifest)
                 self.assertEqual(installed.stat().st_ino, output_inode)
                 self.assertEqual(installed.stat().st_nlink, 1)
                 newer = self.publish(store, run, asset, b"newer audiobook")
-                (newer.parent / "audiobook.m4b").write_bytes(b"user edit")
-                self.assertEqual(installed.read_bytes(), b"validated audiobook")
+                resolve_audio(newer).write_bytes(b"user edit")
+                self.assertFalse(installed.exists())
+                self.assertEqual(resolve_audio(newer).read_bytes(), b"user edit")
 
     def test_owned_candidates_cannot_alias_other_files(self):
         with Store(self.root).lock() as store:
@@ -457,7 +437,7 @@ class StorageTests(unittest.TestCase):
             scratch.unlink()
             old = self.publish(store, run, asset)
             output = store.stage(run, "b1") / "output.m4b"
-            os.link(old.parent / "audiobook.m4b", output)
+            os.link(resolve_audio(old), output)
             with self.assertRaises(IntegrityFailure):
                 store.publish(
                     self.book, [asset], None, output, AudioSettings(), run, self.evidence.normalization
@@ -491,21 +471,49 @@ class StorageTests(unittest.TestCase):
                         self.publish(store, run, asset, b"new valid audiobook")
                 with Store(root).lock() as recovered:
                     current = recovered.current(self.book.id)
-                    value = verify_files(current)
-                    self.assertNotEqual(current, old)
-                    self.assertEqual(value.previous_generation, old.parent.name)
-                    self.assertTrue(old.exists())
+                    verify_files(current)
+                    self.assertEqual(current, old)
+                    self.assertEqual(resolve_audio(current).read_bytes(), b"new valid audiobook")
+                    self.assertEqual(len(list(root.glob("*.m4b"))), 1)
+                    self.assertFalse(any((Store(root).root / "books").rglob("*.m4b")))
                     self.assertEqual(list((Store(root).root / "publications").glob("*.json")), [])
 
-    def test_conflicting_later_pointer_never_rewinds(self):
+    def test_pending_publication_does_not_overwrite_newer_metadata(self):
+        path, asset = self.ready()
+        with Store(self.root).lock() as store:
+            run = store.create_run([self.book], {})
+
+            def fault(step):
+                if step == "publication_prepared":
+                    raise Crash()
+
+            store.fault_hook = fault
+            with self.assertRaises(Crash):
+                self.publish(store, run, asset, b"pending")
+            newer = read_manifest(path).model_copy(update={"run_id": "another-run"})
+            path.write_text(newer.model_dump_json())
+        with Store(self.root).lock() as store:
+            self.assertEqual(read_manifest(store.current("b1")).run_id, "another-run")
+            self.assertTrue(any("superseded" in warning for warning in store.warnings))
+
+    def test_completed_backup_tracks_only_the_current_file(self):
         with Store(self.root).lock() as store:
             run = store.create_run([self.book], {})
             asset = self.source(store, run)
-            old = self.publish(store, run, asset, b"old")
-            later = self.publish(store, run, asset, b"later")
-            # Create an interrupted candidate whose prior was old. CURRENT was
-            # subsequently advanced by another completed publication.
-            (Store(self.root).root / "books/b1/CURRENT").write_text(old.parent.name + "\n")
+            path = self.publish(store, run, asset)
+            later_run = store.create_run([self.book], {})
+            self.publish(store, later_run, asset, b"later audiobook")
+            self.assertEqual(store.completed_backup(run, "b1"), path)
+            self.assertEqual(store.completed_backup(later_run, "b1"), path)
+            self.assertEqual(read_manifest(path).run_id, later_run)
+            self.assertEqual(resolve_audio(path).read_bytes(), b"later audiobook")
+        with Store(self.root).lock(exclusive=False) as reader:
+            self.assertEqual(reader.completed_backup(later_run, "b1"), path)
+
+    def test_completed_backup_requires_committed_metadata(self):
+        path, asset = self.ready()
+        with Store(self.root).lock() as store:
+            run = store.create_run([self.book], {})
 
             def fault(step):
                 if step == "publication_installed":
@@ -513,83 +521,17 @@ class StorageTests(unittest.TestCase):
 
             store.fault_hook = fault
             with self.assertRaises(Crash):
-                self.publish(store, run, asset, b"candidate")
-            (Store(self.root).root / "books/b1/CURRENT").write_text(later.parent.name + "\n")
-        with Store(self.root).lock() as recovered:
-            self.assertEqual(recovered.current("b1"), later)
-            self.assertTrue(any("conflict" in warning for warning in recovered.warnings))
-            value = read_manifest(later)
-            self.assertEqual(value.previous_generation, old.parent.name)
-
-    def test_completed_generation_survives_later_publication_and_shared_read(self):
+                self.publish(store, run, asset, b"pending audiobook")
+            self.assertIsNone(store.completed_backup(run, "b1"))
         with Store(self.root).lock() as store:
-            run = store.create_run([self.book], {})
-            asset = self.source(store, run)
-            completed = self.publish(store, run, asset)
-            later_run = store.create_run([self.book], {})
-            later = self.publish(store, later_run, asset, b"later audiobook")
-            self.assertEqual(store.completed_generation(run, "b1"), completed)
-            self.assertEqual(store.completed_generation(later_run, "b1"), later)
-            self.assertEqual(store.current("b1"), later)
-        with Store(self.root).lock(exclusive=False) as reader:
-            self.assertEqual(reader.completed_generation(run, "b1"), completed)
-        (completed.parent / "audiobook.m4b").write_bytes(b"corrupted")
-        with Store(self.root).lock(exclusive=False) as reader:
-            with self.assertRaises(IntegrityFailure):
-                reader.completed_generation(run, "b1")
+            self.assertEqual(store.completed_backup(run, "b1"), path)
 
-    def test_completed_generation_requires_successful_pointer_and_rejects_ambiguity(self):
-        with Store(self.root).lock() as store:
-            old_run = store.create_run([self.book], {})
-            asset = self.source(store, old_run)
-            old = self.publish(store, old_run, asset)
-            pending_run = store.create_run([self.book], {})
-
-            def fault(step):
-                if step == "publication_available":
-                    raise Crash()
-
-            store.fault_hook = fault
-            with self.assertRaises(Crash):
-                self.publish(store, pending_run, asset, b"pending audiobook")
-            self.assertIsNone(store.completed_generation(pending_run, "b1"))
-            self.assertEqual(store.current("b1"), old)
-        with Store(self.root).lock() as recovered:
-            completed = recovered.completed_generation(pending_run, "b1")
-            self.assertEqual(completed, recovered.current("b1"))
-            self.publish(recovered, pending_run, asset, b"ambiguous audiobook")
-            with self.assertRaises(IntegrityFailure):
-                recovered.completed_generation(pending_run, "b1")
-
-    def test_completed_generation_uses_current_evidence_after_ledger_loss(self):
+    def test_completed_backup_uses_manifest_evidence_after_ledger_loss(self):
         manifest, _ = self.ready()
         run = read_manifest(manifest).run_id
         (Store(self.root).root / "state.sqlite3").unlink()
         with Store(self.root).lock() as recovered:
-            self.assertEqual(recovered.completed_generation(run, "b1"), manifest)
-
-    def test_completed_generation_excludes_conflicting_candidate(self):
-        with Store(self.root).lock() as store:
-            run = store.create_run([self.book], {})
-            asset = self.source(store, run)
-            old = self.publish(store, run, asset)
-            later_run = store.create_run([self.book], {})
-            later = self.publish(store, later_run, asset, b"later")
-            pending_run = store.create_run([self.book], {})
-            pointer = Store(self.root).root / "books/b1/CURRENT"
-            pointer.write_text(old.parent.name + "\n")
-
-            def fault(step):
-                if step == "publication_available":
-                    raise Crash()
-
-            store.fault_hook = fault
-            with self.assertRaises(Crash):
-                self.publish(store, pending_run, asset, b"conflicting candidate")
-            pointer.write_text(later.parent.name + "\n")
-        with Store(self.root).lock() as recovered:
-            self.assertIsNone(recovered.completed_generation(pending_run, "b1"))
-            self.assertEqual(recovered.current("b1"), later)
+            self.assertEqual(recovered.completed_backup(run, "b1"), manifest)
 
     def test_dedup_checks_existing_object_and_never_overwrites(self):
         with Store(self.root).lock() as store:
@@ -671,21 +613,18 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(IntegrityFailure):
             verify_files(destination)
 
-    def test_managed_generation_cannot_masquerade_as_bundle(self):
+    def test_managed_backup_cannot_masquerade_as_bundle(self):
         manifest, _ = self.ready()
         copy = self.base / "copy"
         shutil.copytree(manifest.parent, copy)
         with self.assertRaises(IntegrityFailure):
             verify_files(copy)
 
-    def test_missing_current_is_not_guessed_and_cleanup_is_blocked(self):
-        self.ready()
-        (Store(self.root).root / "books/b1/CURRENT").unlink()
+    def test_missing_manifest_is_not_guessed_from_audiobook_names(self):
+        path, _ = self.ready()
+        path.unlink()
         with Store(self.root).lock() as store:
-            self.assertIsNone(store.current("b1"))
-            self.assertTrue(any("CURRENT missing" in x for x in store.warnings))
-            with self.assertRaises(StorageFailure):
-                store.cleanup(apply=True)
+            self.assertIsNone(store.manifest_path("b1"))
 
     def test_malformed_journal_quarantined_without_blocking_new_work(self):
         with Store(self.root).lock():
@@ -698,56 +637,28 @@ class StorageTests(unittest.TestCase):
             with self.assertRaises(StorageFailure):
                 store.cleanup(apply=True)
 
-    def test_cleanup_retains_current_previous_and_pending_assets(self):
+    def test_cleanup_retains_current_and_pending_assets_only(self):
         with Store(self.root).lock() as store:
-            generations, assets = [], []
-            for n in range(3):
+            assets = []
+            for number in range(3):
                 run = store.create_run([self.book], {})
-                asset = self.source(store, run, f"source {n}".encode())
+                asset = self.source(store, run, f"source {number}".encode())
                 assets.append(asset)
-                generations.append(self.publish(store, run, asset, f"audiobook {n}".encode()))
+                path = self.publish(store, run, asset, f"audio {number}".encode())
                 store.set_run_status(run, "Published")
             pending = store.create_run([self.book], {})
             pending_asset = self.source(store, pending, b"pending original")
             store.set_run_status(pending, "Resumable")
-            preview = store.cleanup()
-            self.assertEqual(preview["generations"], 1)
-            self.assertEqual(preview["assets"], 1)
-            self.assertTrue(generations[0].exists())
-            applied = store.cleanup(apply=True)
-            self.assertEqual(preview["paths"], applied["paths"])
-            self.assertFalse(generations[0].exists())
+            self.assertEqual(store.cleanup()["assets"], 2)
+            self.assertNotIn("generations", store.cleanup())
+            store.cleanup(apply=True)
             self.assertFalse(store.asset_path(assets[0]).exists())
-            for generation in generations[1:]:
-                verify_files(generation)
+            self.assertFalse(store.asset_path(assets[1]).exists())
+            verify_files(path)
             self.assertTrue(store.asset_path(pending_asset).exists())
             store.abandon(pending)
-            self.assertEqual(store.cleanup()["assets"], 1)
             store.cleanup(apply=True)
             self.assertFalse(store.asset_path(pending_asset).exists())
-
-    def test_cleanup_preserves_completed_books_of_resumable_run_until_abandoned(self):
-        with Store(self.root).lock() as store:
-            partial_run = store.create_run(
-                [self.book, Book(id="b2", title="Pending book", chapters=(self.chapter,))], {}
-            )
-            original = self.source(store, partial_run, b"partial run source")
-            completed = self.publish(store, partial_run, original)
-            store.set_run_status(partial_run, "Resumable")
-            for n in range(2):
-                run = store.create_run([self.book], {})
-                asset = self.source(store, run, f"new source {n}".encode())
-                self.publish(store, run, asset, f"new audiobook {n}".encode())
-                store.set_run_status(run, "Published")
-            self.assertEqual(store.cleanup(apply=True)["generations"], 0)
-            self.assertEqual(store.completed_generation(partial_run, "b1"), completed)
-            self.assertTrue(store.asset_path(original).exists())
-            store.abandon(partial_run)
-            result = store.cleanup(apply=True)
-            self.assertEqual(result["generations"], 1)
-            self.assertEqual(result["assets"], 1)
-            self.assertFalse(completed.exists())
-            self.assertFalse(store.asset_path(original).exists())
 
     def test_frozen_reuse_pins_original_and_evidence_recomputed(self):
         with Store(self.root).lock() as store:
@@ -882,17 +793,17 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(lock_path.stat().st_ino, inode)
                     self.assertFalse((Store(root).root / ".cleanup.json").exists())
 
-    def test_cleanup_replay_finishes_generation_and_asset_retirement(self):
+    def test_cleanup_replays_asset_retirement_without_removing_current_backup(self):
         for step in ("cleanup_prepared", "cleanup_database", "cleanup_removed"):
             with self.subTest(step=step):
                 root = self.base / step
                 with Store(root).lock() as store:
-                    generations, assets = [], []
-                    for n in range(3):
+                    assets = []
+                    for number in range(3):
                         run = store.create_run([self.book], {})
-                        asset = self.source(store, run, f"source {n}".encode())
+                        asset = self.source(store, run, f"source {number}".encode())
                         assets.append(asset)
-                        generations.append(self.publish(store, run, asset, f"audio {n}".encode()))
+                        path = self.publish(store, run, asset, f"audio {number}".encode())
                         store.set_run_status(run, "Published")
 
                     def fault(actual, expected=step):
@@ -902,35 +813,31 @@ class StorageTests(unittest.TestCase):
                     store.fault_hook = fault
                     with self.assertRaises(Crash):
                         store.cleanup(apply=True)
-                with Store(root).lock() as recovered:
-                    self.assertFalse(generations[0].exists())
-                    self.assertFalse(recovered.asset_path(assets[0]).exists())
-                    self.assertEqual(recovered.current("b1"), generations[-1])
-                    for path in generations[1:]:
-                        verify_files(path)
-                    self.assertFalse((Store(root).root / ".cleanup.json").exists())
+                with Store(root).lock() as store:
+                    self.assertFalse(store.asset_path(assets[0]).exists())
+                    self.assertFalse(store.asset_path(assets[1]).exists())
+                    verify_files(path)
+                    self.assertFalse((store.root / ".cleanup.json").exists())
 
-    def test_reused_generation_is_durable_and_retained_until_run_abandoned(self):
-        original, asset = self.ready()
+    def test_reuse_is_durable_but_does_not_retain_a_replaced_backup(self):
+        path, asset = self.ready()
         with Store(self.root).lock() as store:
             run = store.create_run([self.book], {})
-            store.record_generation_reuse(run, self.book, original, verify_files(original))
+            store.record_backup_reuse(run, self.book, path, verify_files(path))
             store.set_run_status(run, "Resumable")
-            for number in range(2):
-                other = store.create_run([self.book], {})
-                fresh = self.source(store, other, f"replacement {number}".encode())
-                self.publish(store, other, fresh)
-                store.set_run_status(other, "Published")
-            current = store.current(self.book.id)
+        with Store(self.root).lock() as store:
+            self.assertEqual(store.completed_backup(run, "b1"), path)
+            fresh_run = store.create_run([self.book], {})
+            fresh = self.source(store, fresh_run, b"replacement source")
+            self.publish(store, fresh_run, fresh, b"replacement audiobook")
+            store.set_run_status(fresh_run, "Published")
             store.cleanup(apply=True)
-        with Store(self.root).lock() as recovered:
-            self.assertEqual(recovered.completed_generation(run, self.book.id), original)
-            self.assertEqual(recovered.current(self.book.id), current)
-            self.assertEqual(recovered.find_run_source(run, self.book.id, self.chapter).sha256, asset.sha256)
-            recovered.abandon(run)
-            recovered.cleanup(apply=True)
-            self.assertFalse(original.exists())
-            self.assertIsNone(recovered.completed_generation(run, self.book.id))
+            self.assertIsNone(store.completed_backup(run, "b1"))
+            self.assertTrue(store.find_run_source(run, "b1", self.chapter))
+            store.abandon(run)
+            store.cleanup(apply=True)
+            self.assertFalse(store.asset_path(asset).exists())
+            self.assertEqual(len(list(self.root.glob("*.m4b"))), 1)
 
     def test_completed_reuse_rejects_conflicting_frozen_sources_atomically(self):
         original, asset = self.ready()
@@ -941,8 +848,8 @@ class StorageTests(unittest.TestCase):
             self.assertFalse(store.matches_run_captures(run, self.book.id, manifest))
             pins_before = set(store.db.execute("SELECT sha FROM pins WHERE run=?", (run,)))
             with self.assertRaises(IntegrityFailure):
-                store.record_generation_reuse(run, self.book, original, manifest)
-            self.assertIsNone(store.completed_generation(run, self.book.id))
+                store.record_backup_reuse(run, self.book, original, manifest)
+            self.assertIsNone(store.completed_backup(run, self.book.id))
             self.assertEqual(store.find_run_source(run, self.book.id, self.chapter).sha256, captured.sha256)
             self.assertEqual(set(store.db.execute("SELECT sha FROM pins WHERE run=?", (run,))), pins_before)
 

@@ -197,7 +197,7 @@ def parser() -> argparse.ArgumentParser:
     verify = commands.add_parser("verify", help="Offline checksum, metadata, and full M4B decoding")
     verify.add_argument("path", type=Path)
     audio(verify)
-    build = commands.add_parser("build", help="Offline rebuild/import of a bundle or managed generation")
+    build = commands.add_parser("build", help="Offline rebuild/import of a bundle or managed backup")
     root(build)
     audio(build)
     budget(build)
@@ -205,7 +205,6 @@ def parser() -> argparse.ArgumentParser:
     export = commands.add_parser("export", help="Create a self-contained portable backup")
     root(export)
     export.add_argument("--book", required=True)
-    export.add_argument("--generation", default="current")
     export.add_argument("--to", type=Path, required=True)
     for name, help_text in [
         ("status", "List runs and resumable failures"),
@@ -262,7 +261,7 @@ def _run(args, cancel: threading.Event) -> int:
             if saved["status"] not in ("Active", "Resumable"):
                 raise ValueError("Only resumable runs may be resumed")
             with destination.lock():
-                captured = destination.completed_generation(args.run, saved["books"][0]["id"])
+                captured = destination.completed_backup(args.run, saved["books"][0]["id"])
                 if captured:
                     rebuild(
                         destination,
@@ -379,20 +378,16 @@ def _run(args, cancel: threading.Event) -> int:
                 )
         elif args.command == "abandon":
             store.abandon(args.run)
-            print("Run abandoned; published generations unchanged.")
+            print("Run abandoned; completed backups unchanged.")
         elif args.command == "reset-recovery":
             store.reset_recovery()
             print("Unfinished recovery discarded; cleanup protection released.")
         elif args.command == "cleanup":
             print(json.dumps(store.cleanup(apply=args.apply), indent=2))
         elif args.command == "export":
-            path = (
-                store.current(args.book)
-                if args.generation == "current"
-                else store.generation(args.book, args.generation)
-            )
+            path = store.current(args.book)
             if path is None:
-                raise ValueError("No current generation for that book")
+                raise ValueError("No completed backup for that book")
             result = export_bundle(path, args.to)
             print(f"Portable backup: {result}")
     return 0

@@ -38,7 +38,7 @@ class MaintenanceTests(unittest.TestCase):
         with Store(self.root).lock() as store:
             current = store.current(self.entries[0].id)
             self.assertIsNotNone(current)
-            self.assertNotEqual(current, old)
+            self.assertEqual(read_manifest(current).run_id, run)
             self.assertEqual(store.visible_audiobook(current).read_bytes(), b"new replacement audiobook")
             self.assertTrue(any("superseded" in message for message in store.warnings))
             self.assertFalse((store.root / "deletions/a.json").exists())
@@ -53,7 +53,7 @@ class MaintenanceTests(unittest.TestCase):
                     store.delete_selected(self.entries[:1])
             visible.write_bytes(b"user replacement file")
         with Store(self.root).lock() as store:
-            self.assertIsNone(store.current_manifest_path(self.entries[0].id))
+            self.assertIsNone(store.manifest_path(self.entries[0].id))
             self.assertEqual(visible.read_bytes(), b"user replacement file")
 
     def test_deletion_recovers_at_each_durable_boundary(self):
@@ -73,7 +73,7 @@ class MaintenanceTests(unittest.TestCase):
                     with self.assertRaises(Crash):
                         store.delete_selected(self.entries[:1])
                 with Store(root).lock() as store:
-                    self.assertIsNone(store.current_manifest_path(self.entries[0].id))
+                    self.assertIsNone(store.manifest_path(self.entries[0].id))
                     self.assertFalse(manifest.exists())
                     self.assertFalse(visible.exists())
                     self.assertFalse(list((store.root / "deletions").glob("*.json")))
@@ -85,7 +85,7 @@ class MaintenanceTests(unittest.TestCase):
             visible.write_bytes(b"")
             store.delete_selected(self.entries[:1])
             self.assertFalse(visible.exists())
-            self.assertIsNone(store.current_manifest_path(self.entries[0].id))
+            self.assertIsNone(store.manifest_path(self.entries[0].id))
 
     def test_delete_failure_is_replayed_and_prior_books_are_already_committed(self):
         from unittest.mock import patch
@@ -104,9 +104,7 @@ class MaintenanceTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     store.delete_selected(self.entries)
             self.assertFalse(first.exists())
-            self.assertEqual(
-                store.db.execute("SELECT count(*) FROM generations WHERE book='a'").fetchone()[0], 0
-            )
+            self.assertEqual(store.db.execute("SELECT count(*) FROM backups WHERE book='a'").fetchone()[0], 0)
             self.assertTrue(second.exists())
             self.assertTrue((store.root / "deletions/b.json").exists())
         with Store(self.root).lock() as store:

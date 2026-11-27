@@ -27,7 +27,7 @@ from .jobs import BudgetSettings, Job, Kind, Ledger, Resources
 from .models import Asset, AudioEvidence, AudioSettings, Book, Chapter, LibraryEntry
 from .provider import RemoteBook, SoundboothProvider
 from .storage import Store
-from .manifests import read_manifest, verify_files, verify_audiobook, resolve_record
+from .manifests import resolve_audio, read_manifest, verify_files, verify_audiobook, resolve_record
 from .stages import STAGES, Lane, ProgressStatus, task_count
 from .records import Manifest, build_fingerprint
 from .checkpoints import Candidate
@@ -157,7 +157,7 @@ class PathResult:
 @dataclass(frozen=True)
 class ExistingResult:
     path: Path
-    manifest: Manifest
+    manifest: Manifest | None
 
 
 WorkerResult = RemoteBook | CandidateResult | CandidateRejected | SourceResult | PathResult | ExistingResult
@@ -285,13 +285,11 @@ class BackupService:
                 context = contexts[book.id]
                 context.book = book
                 try:
-                    completed = self.store.completed_generation(resume_id, book.id)
+                    completed = self.store.completed_backup(resume_id, book.id)
                     if completed:
                         captured = self.store.verify_audiobook(completed)
                         if captured.book != book:
-                            raise IntegrityFailure(
-                                "Completed generation differs from the frozen run snapshot"
-                            )
+                            raise IntegrityFailure("Completed backup differs from the frozen run snapshot")
                         context.complete(completed, reused=captured.run_id != resume_id)
                         completed_books.add(book.id)
                         self.progress(f"Already published; retaining {book.title}")
@@ -551,14 +549,7 @@ class BackupService:
         self._notify_progress(session.contexts, session.ledger.jobs(session.id))
         try:
             assert context.output is not None
-            copy_key = "visible-" + job.book_id
-            copy_work = self.store.visible_copy_directory
-            if not session.resources.reserve(copy_key, context.output.stat().st_size, copy_work):
-                raise BlockedCapacity("Insufficient disk capacity for the visible audiobook copy")
-            try:
-                self._publish(session.id, context)
-            finally:
-                session.resources.release(copy_key)
+            self._publish(session.id, context)
             assert context.published is not None
             session.ledger.state(
                 job.id,
@@ -671,10 +662,11 @@ class BackupService:
         assert context.book is not None
         if job.kind == Kind.CHECK_EXISTING:
             assert context.existing_manifest is not None
-            return ExistingResult(
-                context.existing_manifest,
-                verify_audiobook(context.existing_manifest, check=self.store.file_checks.check),
-            )
+            try:
+                manifest = verify_audiobook(context.existing_manifest, check=self.store.file_checks.check)
+            except (IntegrityFailure, OSError):
+                manifest = None
+            return ExistingResult(context.existing_manifest, manifest)
         if job.kind == Kind.DOWNLOAD:
             assert context.remote
             remote = context.remote
@@ -764,7 +756,7 @@ class BackupService:
             self.store.save_frozen_books(run_id, [c.book for c in contexts.values() if c.book])
             dependency = job.id
             if not self._has_cache_clear(ledger, run_id, job.book_id):
-                current = self.store.current_manifest_path(job.book_id)
+                current = self.store.manifest_path(job.book_id)
                 if current is not None:
                     manifest = read_manifest(current)
                     if (
@@ -779,7 +771,7 @@ class BackupService:
             if dependency == job.id:
                 for previous in ledger.jobs(run_id):
                     if previous.book_id == job.book_id and previous.kind == Kind.CHECK_EXISTING:
-                        # CURRENT or tool settings can change while a run is stopped.
+                        # The completed backup or tool settings can change while a run is stopped.
                         # Retire its former gate before reusing the normal source graph.
                         ledger.state(previous.id, "done", {"not_reused": True})
             verification = []
@@ -801,16 +793,21 @@ class BackupService:
             ledger.add(run_id, job.book_id, Kind.CLEANUP, dependencies=(publish,))
         elif job.kind == Kind.CHECK_EXISTING:
             assert isinstance(result, ExistingResult) and context.book
-            for chapter, record in zip(context.book.chapters, result.manifest.sources, strict=True):
-                warning = validate_source_duration(chapter, _evidence(record))
-                if warning:
-                    self.progress(f"Warning: {context.entry.title}: {warning}")
-            self.store.record_generation_reuse(run_id, context.book, result.path, result.manifest)
-            context.complete(result.path, reused=True)
-            for pending in ledger.jobs(run_id):
-                if pending.book_id == job.book_id and pending.kind != Kind.CLEANUP:
-                    ledger.state(pending.id, "done", {"reused_generation": result.path.parent.name})
-            self.progress(f"Reused verified completed backup: {context.book.title}")
+            if result.manifest is None:
+                self.progress(
+                    f"{context.entry.title}: finished file is unavailable or changed; creating a new backup"
+                )
+            else:
+                for chapter, record in zip(context.book.chapters, result.manifest.sources, strict=True):
+                    warning = validate_source_duration(chapter, _evidence(record))
+                    if warning:
+                        self.progress(f"Warning: {context.entry.title}: {warning}")
+                self.store.record_backup_reuse(run_id, context.book, result.path, result.manifest)
+                context.complete(result.path, reused=True)
+                for pending in ledger.jobs(run_id):
+                    if pending.book_id == job.book_id and pending.kind != Kind.CLEANUP:
+                        ledger.state(pending.id, "done", {"reused_backup": result.manifest.build_fingerprint})
+                self.progress(f"Reused verified completed backup: {context.book.title}")
         elif job.kind in (Kind.DOWNLOAD, Kind.COVER_DOWNLOAD):
             assert isinstance(result, CandidateResult)
             subject = job.subject if job.kind == Kind.DOWNLOAD else "cover"
@@ -893,7 +890,7 @@ def verify_completed_audiobook(
     """Deep-check the finished audiobook against its captured, previously validated timeline."""
     path = path / "manifest.json" if path.is_dir() else path
     manifest = verify_audiobook(path)
-    target = audiobook if audiobook is not None else path.parent / manifest.audio.path
+    target = audiobook if audiobook is not None else resolve_audio(path, manifest)
     if audiobook is not None:
         check_file(target, manifest.audio)
     audio.validate_m4b(
@@ -918,7 +915,7 @@ def verify_backup(path: Path, audio: AudioTools, cancel: threading.Event | None 
             raise IntegrityFailure("Source measurements disagree with saved evidence")
     # Validate the captured output against its captured timeline, not a newer decoder's derived timeline.
     audio.validate_m4b(
-        path.parent / manifest.audio.path,
+        resolve_audio(path, manifest),
         book,
         [_evidence(a).frames for a in sources],
         manifest.cover is not None,
@@ -1008,14 +1005,14 @@ def rebuild(
     progress: Callable[[str], None] = print,
     resume_id: str | None = None,
 ) -> Path:
-    """Verify/import offline inputs under resource limits and publish a new generation."""
+    """Verify/import offline inputs under resource limits and publish the completed backup."""
     options = options or Options(audio=audio.settings)
     if resume_id:
         saved = store.load_run(resume_id)
         if saved["status"] not in ("Active", "Resumable") or saved["settings"].get("mode") != "offline":
             raise StorageFailure("This run is not a resumable offline build")
         frozen = Book.model_validate(saved["books"][0])
-        completed = store.completed_generation(resume_id, frozen.id)
+        completed = store.completed_backup(resume_id, frozen.id)
         if completed:
             captured = store.verify_audiobook(completed)
             if captured.book != frozen:
@@ -1091,8 +1088,7 @@ def rebuild(
         estimate = int(
             sum(_evidence(a).frames for a in sources) / 48000 * options.audio.bitrate_kbps * 1000 / 8
         )
-        # Reserve both the immutable generation and its independent user copy.
-        needed = 2 * estimate + max(estimate // 4, 64 * 1024**2)
+        needed = estimate + max(estimate // 4, 64 * 1024**2)
         if not resources.reserve("build", needed, build_dir):
             raise BlockedCapacity("Insufficient disk capacity for the offline M4B build")
         try:

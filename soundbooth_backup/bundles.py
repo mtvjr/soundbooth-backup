@@ -1,4 +1,4 @@
-"""Self-contained portable exports from an owned managed generation."""
+"""Self-contained portable exports from an owned managed backup."""
 
 from contextlib import nullcontext
 from pathlib import Path
@@ -13,7 +13,7 @@ from .filesystem import (
     sync_directory,
     install_without_replacement,
 )
-from .manifests import manifest_path, read_manifest, managed_root, resolve_record, verify_files
+from .manifests import manifest_path, read_manifest, managed_root, resolve_record, resolve_audio, verify_files
 from .storage import Store
 from .models import Asset
 from .records import Manifest
@@ -50,7 +50,7 @@ def export_bundle(manifest_file: Path, destination: Path) -> Path:
             if not target.exists():
                 copy_file(source, target)
             checks.check(target, exported)
-        copy_file(path.parent / "audiobook.m4b", temporary / "audiobook.m4b")
+        copy_file(resolve_audio(path, manifest), temporary / "audiobook.m4b")
         write_json(temporary / "manifest.json", output.model_dump(mode="json"))
         verify_files(temporary, check=checks.check)
         sync_directory(temporary)

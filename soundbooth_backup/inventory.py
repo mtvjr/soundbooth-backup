@@ -67,7 +67,7 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
             book: Book | None = None
             inventory_error = None
             try:
-                manifest_path = store.current_manifest_path(book_id)
+                manifest_path = store.manifest_path(book_id)
                 if manifest_path:
                     manifest = read_manifest(manifest_path)
                     book = manifest.book
@@ -107,7 +107,7 @@ def read_inventory(store: Store) -> tuple[LocalBackup, ...]:
                 if run["status"] in ("Active", "Resumable"):
                     try:
                         finished = (
-                            store.completed_generation(run["id"], book_id, verify=False)
+                            store.completed_backup(run["id"], book_id, verify=False)
                             if not inventory_error
                             else None
                         )

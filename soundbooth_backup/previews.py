@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .filesystem import safe_path, write_bytes, write_json
+from .filesystem import safe_path, write_bytes, write_json, hash_file
 from .layout import BackupLayout
 from .models import Book, LibraryEntry
 
@@ -23,13 +23,13 @@ class PreviewCache:
     def __init__(self, root: Path):
         self.root = BackupLayout(root).storage_root
 
-    def read(self, entry: LibraryEntry, *, generation: Path | None = None) -> Preview | None:
+    def read(self, entry: LibraryEntry, *, backup: Path | None = None) -> Preview | None:
         metadata = safe_path(self.root, f"previews/{entry.id}/metadata.json")
         try:
             value = json.loads(metadata.read_text(encoding="utf-8"))
             if value["entry"] != entry.model_dump(mode="json"):
                 return None
-            if generation is not None and value.get("generation") != str(generation):
+            if backup is not None and value.get("backup_sha256") != hash_file(backup)[0]:
                 return None
             book = Book.model_validate(value["book"])
             if book.id != entry.id:
@@ -49,7 +49,7 @@ class PreviewCache:
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
-    def save(self, entry: LibraryEntry, preview: Preview, *, generation: Path | None = None):
+    def save(self, entry: LibraryEntry, preview: Preview, *, backup: Path | None = None):
         if len(preview.cover) > MAX_COVER_BYTES:
             raise ValueError("Preview artwork exceeds the size limit")
         if preview.cover:
@@ -61,6 +61,6 @@ class PreviewCache:
                 "book": preview.book.model_dump(mode="json"),
                 "cover_sha256": hashlib.sha256(preview.cover).hexdigest() if preview.cover else None,
                 "cover_pending": preview.cover_pending,
-                "generation": str(generation) if generation else None,
+                "backup_sha256": hash_file(backup)[0] if backup else None,
             },
         )

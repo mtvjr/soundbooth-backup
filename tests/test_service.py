@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from soundbooth_backup.manifests import read_manifest
+from soundbooth_backup.manifests import resolve_audio, read_manifest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -234,16 +234,18 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(len(report.outputs), 1)
             self.assertEqual(built.call_count, 1)
 
-    def test_damaged_completed_generation_fails_only_its_book(self):
+    def test_changed_finished_audiobook_is_preserved_and_downloaded_again(self):
         first = self.run_backup(self.entries[:1])
-        (first.outputs[0].parent / "audiobook.m4b").write_bytes(b"corrupted generation")
+        modified = resolve_audio(first.outputs[0])
+        modified.write_bytes(b"user modification")
         report = self.run_backup()
-        self.assertEqual(set(report.failures), {"b1"})
+        self.assertFalse(report.failures)
         self.assertFalse(report.cancelled)
-        self.assertEqual(len(report.outputs), 1)
-        self.assertEqual(read_manifest(report.outputs[0]).book.id, "b2")
+        self.assertEqual(len(report.outputs), 2)
+        self.assertEqual(modified.read_bytes(), b"user modification")
+        self.assertNotEqual(resolve_audio(report.outputs[0]), modified)
 
-    def test_verify_checks_visible_bytes_in_addition_to_hidden_generation(self):
+    def test_verify_checks_visible_bytes_in_addition_to_saved_metadata(self):
         from soundbooth_backup.service import verify_completed_audiobook
 
         report = self.run_backup(self.entries[:1])
@@ -289,23 +291,6 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(report.outputs), 1)
         self.assertEqual(read_manifest(report.outputs[0]).book.id, "b2")
         self.assertFalse(report.cancelled)
-
-    def test_publish_capacity_defers_without_cancelling_other_books(self):
-        reserve = Resources.reserve
-        deferred = []
-
-        def limited(resources, key, maximum, directory):
-            if key == "visible-b1" and not deferred:
-                deferred.append(key)
-                return False
-            return reserve(resources, key, maximum, directory)
-
-        with patch.object(Resources, "reserve", limited):
-            report = self.run_backup()
-        self.assertEqual(deferred, ["visible-b1"])
-        self.assertFalse(report.cancelled)
-        self.assertFalse(report.failures)
-        self.assertEqual(len(report.outputs), 2)
 
     def test_completed_download_is_retained_when_cancellation_arrives_at_return(self):
         cancel = threading.Event()
@@ -498,7 +483,7 @@ class ServiceTests(unittest.TestCase):
                     "-show_format",
                     "-of",
                     "json",
-                    str(path.parent / "audiobook.m4b"),
+                    str(resolve_audio(path)),
                 ],
                 capture_output=True,
                 text=True,
@@ -615,7 +600,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(verified.book, manifest.book)
         self.assertEqual(verified.cover.sha256, manifest.cover.sha256)
 
-    def test_new_run_reuses_verified_completed_generation_without_download_or_encoding(self):
+    def test_new_run_reuses_verified_completed_backup_without_download_or_encoding(self):
         first = self.run_backup(self.entries[:1])
         original = first.outputs[0]
         before = {
@@ -638,9 +623,9 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(any("build" in row.active_steps for rows in snapshots for row in rows))
         self.assertEqual(snapshots[-1][0].status, "reused")
         with Store(self.root).lock() as store:
-            self.assertEqual(store.completed_generation(second.run_id, "b1"), original)
+            self.assertEqual(store.completed_backup(second.run_id, "b1"), original)
             self.assertIsNotNone(store.find_run_cover(second.run_id, "b1"))
-            self.assertEqual(len(list((Store(self.root).root / "books/b1/generations").iterdir())), 1)
+            self.assertEqual(len(list((Store(self.root).root / "books/b1").iterdir())), 1)
 
     def test_completed_reuse_does_not_redecode_or_reencode_after_tool_updates(self):
         original = self.run_backup(self.entries[:1])
@@ -850,49 +835,19 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(resumed.failures)
         self.assertEqual(report.outputs, resumed.outputs)
 
-    def test_visible_copy_reservation_accounts_for_its_actual_working_file(self):
-        from soundbooth_backup.filesystem import copy_file
-
-        reserve = Resources.reserve
-        admitted, copied = [], []
-
-        def reserve_visible(resources, key, maximum, directory):
-            accepted = reserve(resources, key, maximum, directory)
-            if accepted and key.startswith("visible-"):
-                admitted.append(resources.reservations[key])
-            return accepted
-
-        def copy(source, target):
-            copy_file(source, target)
-            if target.name == "audiobook.tmp":
-                self.assertEqual(target.parent, admitted[-1].directory)
-                self.assertEqual(admitted[-1].remaining, 0)
-                copied.append(target)
-
-        with (
-            patch.object(Resources, "reserve", new=reserve_visible),
-            patch("soundbooth_backup.storage.copy_file", side_effect=copy),
-        ):
-            report = self.run_backup(self.entries[:1])
-        self.assertFalse(report.failures)
-        self.assertEqual(len(copied), 1)
-        manifest = verify_backup(report.outputs[0], self.audio)
-        self.assertIn("ffmpeg", manifest.tools)
-        self.assertIn("ffprobe", manifest.tools)
-
     def test_new_run_reuse_persists_across_interrupted_reuse_and_resume(self):
         first = self.run_backup(self.entries[:1])
-        record = Store.record_generation_reuse
+        record = Store.record_backup_reuse
 
         def interrupted(store, *args):
             record(store, *args)
             raise Cancelled("Synthetic interruption after reuse capture")
 
-        with patch.object(Store, "record_generation_reuse", interrupted):
+        with patch.object(Store, "record_backup_reuse", interrupted):
             stopped = self.run_backup(self.entries[:1])
         self.assertTrue(stopped.failures)
         with (
-            patch.object(self.audio, "build", side_effect=AssertionError("Captured completed generation")),
+            patch.object(self.audio, "build", side_effect=AssertionError("Captured completed backup")),
             patch.object(self.provider.client, "download", side_effect=AssertionError("No transfers")),
         ):
             resumed = self.run_backup(self.entries[:1], resume=stopped.run_id)
@@ -1135,7 +1090,7 @@ class ServiceTests(unittest.TestCase):
             second = verify_backup(second_path, self.audio)
         self.assertEqual(second.cover.sha256, captured_cover.sha256)
         self.assertEqual(resolve_asset(second_path, second.cover).read_bytes()[:2], b"\xff\xd8")
-        self.assertEqual(len(list((Store(self.root).root / "books/b1/generations").iterdir())), 1)
+        self.assertEqual(len(list((Store(self.root).root / "books/b1").iterdir())), 1)
 
     def test_refresh_run_resume_reuses_its_captures_after_interleaved_newer_same_id_backup(self):
         refresh = replace(self.options, refresh_sources=True)
@@ -1198,7 +1153,7 @@ class ServiceTests(unittest.TestCase):
             run_id = saved["id"]
             original = store.current("b1")
             self.assertIsNotNone(original)
-            self.assertEqual(store.completed_generation(run_id, "b1"), original)
+            self.assertEqual(store.completed_backup(run_id, "b1"), original)
             before = original.read_bytes()
         shutil.rmtree(bundle)
         shutil.rmtree(self.root)
@@ -1207,9 +1162,7 @@ class ServiceTests(unittest.TestCase):
             patch.object(cli, "NetworkClient", side_effect=AssertionError("Recovered build needs no HTTP")),
             patch.object(cli, "_source_lock", side_effect=AssertionError("Export is no longer present")),
             patch("soundbooth_backup.service._copy_checked", side_effect=AssertionError("Already published")),
-            patch.object(
-                AudioTools, "build", side_effect=AssertionError("Must preserve completed generation")
-            ),
+            patch.object(AudioTools, "build", side_effect=AssertionError("Must preserve completed backup")),
             redirect_stdout(io.StringIO()),
         ):
             result = cli.main(
@@ -1221,7 +1174,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(store.load_run(run_id)["status"], "Published")
             self.assertEqual(len(store.list_runs()), 1)
         self.assertEqual(original.read_bytes(), before)
-        self.assertEqual(len(list((Store(root).root / "books/b1/generations").iterdir())), 1)
+        self.assertEqual(len(list((Store(root).root / "books/b1").iterdir())), 1)
         self.assertEqual(verify_backup(original, self.audio).book, self.books[0])
 
     def test_corrupted_original_fails_full_archive_verification_but_not_finished_audiobook_reuse(self):

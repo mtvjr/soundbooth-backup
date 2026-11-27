@@ -103,7 +103,7 @@ class InventoryTests(unittest.TestCase):
             older = store.create_run([self.book], {"entries": [self.entry.model_dump(mode="json")]})
             store.set_run_status(older, "Resumable")
             latest = store.create_run([self.book], {"entries": [self.entry.model_dump(mode="json")]})
-            store.record_generation_reuse(latest, self.book, manifest, read_manifest(manifest))
+            store.record_backup_reuse(latest, self.book, manifest, read_manifest(manifest))
             store.set_run_status(latest, "Published")
             row = read_inventory(store)[0]
             self.assertEqual(row.status, "downloaded")

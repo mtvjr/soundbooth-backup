@@ -21,6 +21,7 @@ from .checkpoints import DeletionIntent, DownloadRecord, FileEvidence, SplitInte
 from .previews import MAX_COVER_BYTES, Preview, PreviewCache
 from .maintenance import clear_working_directory
 from .layout import BackupLayout
+from .downloads import read_download_links, download_path
 from .records import AudioRecord, Manifest, build_fingerprint, check_contents
 from .stages import Kind, RunStatus
 from .jobs import Ledger
@@ -34,10 +35,15 @@ from .filesystem import (
     write_bytes,
     write_json,
     remove_file,
-    copy_file,
     install_without_replacement,
 )
-from .manifests import read_manifest, verify_files, verify_audiobook, managed_root, resolve_record
+from .manifests import (
+    read_manifest,
+    verify_files,
+    verify_audiobook,
+    resolve_record,
+    resolve_audio,
+)
 
 
 class Store:
@@ -64,10 +70,6 @@ class Store:
     def verify_audiobook(self, path: Path) -> Manifest:
         self._require(False)
         return verify_audiobook(path, check=self.file_checks.check)
-
-    @property
-    def visible_copy_directory(self) -> Path:
-        return self.root / "staging" / "visible-copy"
 
     @property
     def db(self) -> sqlite3.Connection:
@@ -176,16 +178,14 @@ class Store:
             CREATE TABLE IF NOT EXISTS pins(run TEXT, sha TEXT, PRIMARY KEY(run,sha));
             CREATE TABLE IF NOT EXISTS run_covers(run TEXT, book TEXT, value TEXT NOT NULL, PRIMARY KEY(run,book));
             CREATE TABLE IF NOT EXISTS run_sources(run TEXT, book TEXT, source_key TEXT, value TEXT NOT NULL, PRIMARY KEY(run,book,source_key));
-            CREATE TABLE IF NOT EXISTS generations(book TEXT, id TEXT, manifest TEXT NOT NULL, PRIMARY KEY(book,id));
-            CREATE TABLE IF NOT EXISTS publication_intents(id TEXT PRIMARY KEY, value TEXT NOT NULL, status TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS run_generations(run TEXT, book TEXT, generation TEXT NOT NULL, PRIMARY KEY(run,book));
+            CREATE TABLE IF NOT EXISTS backups(book TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS run_backups(run TEXT, book TEXT, fingerprint TEXT NOT NULL, PRIMARY KEY(run,book));
         """)
         version = self.db.execute("SELECT value FROM storage_meta WHERE key='schema'").fetchone()
-        if version and version[0] != "3":
+        if version and version[0] != "4":
             raise StorageFailure("Unsupported storage database schema")
-        # Older executables must not run cleanup without understanding reused
-        # generation references, which can retain an otherwise old generation.
-        self.db.execute("INSERT OR REPLACE INTO storage_meta VALUES('schema','3')")
+        # Older executables must not mutate the single-current-backup layout.
+        self.db.execute("INSERT OR REPLACE INTO storage_meta VALUES('schema','4')")
         if (not existed or version is None) and prior_store:
             self.db.execute(
                 "INSERT OR REPLACE INTO storage_meta VALUES('cleanup_disabled','lost run ledger')"
@@ -297,11 +297,11 @@ class Store:
                                 clear["error"],
                             ),
                         )
-                    completed = self.completed_generation(run_id, book_id)
+                    completed = self.completed_backup(run_id, book_id)
                     if completed:
                         self.db.execute(
-                            "INSERT OR REPLACE INTO run_generations VALUES(?,?,?)",
-                            (child, book_id, completed.parent.name),
+                            "INSERT OR REPLACE INTO run_backups VALUES(?,?,?)",
+                            (child, book_id, read_manifest(completed).build_fingerprint),
                         )
                         cleanup = (
                             self.db.execute(
@@ -337,9 +337,7 @@ class Store:
                     sync_directory(old_stage.parent)
                     sync_directory(new_stage.parent)
                     self.fault_hook("split_stage_moved")
-            completed_child = all(
-                self.completed_generation(child, book_id) is not None for book_id in book_ids
-            )
+            completed_child = all(self.completed_backup(child, book_id) is not None for book_id in book_ids)
             cleanup_pending = (
                 self.db.execute(
                     "SELECT 1 FROM work_jobs WHERE run_id=? AND kind=? AND state!='done'",
@@ -667,51 +665,36 @@ class Store:
                     )
         return updated
 
-    def generation(self, book_id, generation_id):
+    def manifest_path(self, book_id):
         self._require(False)
-        return safe_path(
-            self.root, f"books/{identifier(book_id)}/generations/{identifier(generation_id)}/manifest.json"
-        )
-
-    def current_manifest_path(self, book_id):
-        """Resolve CURRENT without hashing; callers must verify before trusting its files."""
-        self._require(False)
-        pointer = safe_path(self.root, f"books/{identifier(book_id)}/CURRENT")
-        if not pointer.exists():
-            return None
-        try:
-            generation_id = identifier(pointer.read_text("ascii").strip())
-        except (ValueError, OSError) as exc:
-            raise IntegrityFailure("Malformed CURRENT; repair required") from exc
-        path = self.generation(book_id, generation_id)
-        return path
+        path = safe_path(self.root, f"books/{identifier(book_id)}/manifest.json")
+        return path if path.exists() else None
 
     def current(self, book_id):
-        path = self.current_manifest_path(book_id)
+        path = self.manifest_path(book_id)
         if path is None:
             return None
         self.verify_audiobook(path)
         return path
 
-    def record_generation_reuse(self, run_id: str, book: Book, path: Path, manifest: Manifest):
-        """Atomically retain a worker-verified immutable generation for another run."""
+    def record_backup_reuse(self, run_id: str, book: Book, path: Path, manifest: Manifest):
+        """Atomically retain a worker-verified verified backup for another run."""
         self._require()
         saved = self.load_run(run_id)
         frozen = next((value for value in saved["books"] if value["id"] == book.id), None)
-        generation = identifier(manifest.generation_id)
         if frozen != book.model_dump(mode="json") or manifest.book != book:
-            raise IntegrityFailure("Reused generation differs from the frozen book")
-        if path != self.generation(book.id, generation) or path != self.current_manifest_path(book.id):
-            raise IntegrityFailure("Reused generation is not the current managed backup")
+            raise IntegrityFailure("Reused backup differs from the frozen book")
+        if path != self.manifest_path(book.id):
+            raise IntegrityFailure("Reused backup is not the current managed backup")
         if read_manifest(path) != manifest:
             raise IntegrityFailure("Reused manifest changed after verification")
         self.visible_audiobook(path)
         with self.db:
             prior = self.db.execute(
-                "SELECT generation FROM run_generations WHERE run=? AND book=?", (run_id, book.id)
+                "SELECT fingerprint FROM run_backups WHERE run=? AND book=?", (run_id, book.id)
             ).fetchone()
-            if prior and prior[0] != generation:
-                raise IntegrityFailure("Run already captured a different completed generation")
+            if prior and prior[0] != manifest.build_fingerprint:
+                raise IntegrityFailure("Run already captured a different completed backup")
             for record in manifest.assets:
                 self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?)", (run_id, record.sha256))
                 if record.kind == "source":
@@ -721,17 +704,18 @@ class Store:
                         "SELECT value FROM run_covers WHERE run=? AND book=?", (run_id, book.id)
                     ).fetchone()
                     if previous and json.loads(previous[0])["sha256"] != record.sha256:
-                        raise IntegrityFailure("Completed generation differs from this run's captured cover")
+                        raise IntegrityFailure("Completed backup differs from this run's captured cover")
                     self.db.execute(
                         "INSERT OR REPLACE INTO run_covers VALUES(?,?,?)",
                         (run_id, book.id, record.model_dump_json()),
                     )
             self.db.execute(
-                "INSERT OR REPLACE INTO run_generations VALUES(?,?,?)", (run_id, book.id, generation)
+                "INSERT OR REPLACE INTO run_backups VALUES(?,?,?)",
+                (run_id, book.id, manifest.build_fingerprint),
             )
 
     def matches_run_captures(self, run_id: str, book_id: str, manifest: Manifest) -> bool:
-        """A completed generation may not substitute this run's frozen captures."""
+        """A completed backup may not substitute this run's frozen captures."""
         with self._read_database() as connection:
             captured = {
                 key: json.loads(value)["sha256"]
@@ -751,44 +735,23 @@ class Store:
             manifest.cover is not None and json.loads(cover[0])["sha256"] == manifest.cover.sha256
         )
 
-    def completed_generation(self, run_id, book_id, *, verify: bool = True) -> Path | None:
-        """Find one verified generation published or explicitly reused by this run.
-
-        A later run may have advanced CURRENT. Retain the finalized publication
-        evidence and cross-run reuse references so resume does not repeat
-        completed work or rewind that pointer. Installed/available/conflicting candidates alone
-        are insufficient evidence of completion.
-        """
+    def completed_backup(self, run_id, book_id, *, verify: bool = True) -> Path | None:
+        """A run can reuse only the one current backup, never an older revision."""
         self._require(False)
         identifier(run_id)
-        identifier(book_id)
-        with self._read_database() as connection:
-            rows = connection.execute(
-                "SELECT id,value FROM publication_intents WHERE status='Finalized'"
-            ).fetchall()
-            reuse = connection.execute(
-                "SELECT generation FROM run_generations WHERE run=? AND book=?", (run_id, book_id)
-            ).fetchone()
-        candidates = set()
-        if reuse:
-            candidates.add(identifier(reuse[0]))
-        for generation_id, raw in rows:
-            value = json.loads(raw)
-            if value["run"] == run_id and value["book"] == book_id:
-                if value["id"] != generation_id:
-                    raise IntegrityFailure("Publication completion identity mismatch")
-                candidates.add(identifier(generation_id))
-        current = self.current_manifest_path(book_id)
-        if current is not None and read_manifest(current).run_id == run_id:
-            candidates.add(current.parent.name)
-        if len(candidates) > 1:
-            raise IntegrityFailure("Multiple completed generations for one run and book")
-        if not candidates:
+        path = self.manifest_path(book_id)
+        if path is None:
             return None
-        path = self.generation(book_id, candidates.pop())
-        manifest = self.verify_audiobook(path) if verify else read_manifest(path)
-        if manifest.book.id != book_id or (manifest.run_id != run_id and not reuse):
-            raise IntegrityFailure("Completed generation does not match run and book")
+        manifest = read_manifest(path)
+        if manifest.run_id != run_id:
+            with self._read_database() as connection:
+                reference = connection.execute(
+                    "SELECT fingerprint FROM run_backups WHERE run=? AND book=?", (run_id, book_id)
+                ).fetchone()
+            if reference is None or reference[0] != manifest.build_fingerprint:
+                return None
+        if verify:
+            self.verify_audiobook(path)
         return path
 
     def publish(
@@ -805,20 +768,19 @@ class Store:
     ) -> Path:
         self._require()
         self.load_run(run_id)
-        for pending in (self.root / "publications").glob("*.json"):
-            if json.loads(pending.read_text("utf-8"))["book"] == book.id:
+        for journal in (self.root / "publications").glob("*.json"):
+            if json.loads(journal.read_text("utf-8"))["book"] == book.id:
                 raise StorageFailure("Book has an unfinished publication; reconcile first")
         output = Path(output).absolute()
         try:
-            rel = output.relative_to(self.stage(run_id, book.id))
-        except ValueError as exc:
-            raise IntegrityFailure("Audiobook candidate must be in owned staging") from exc
-        safe_path(self.stage(run_id, book.id), rel.as_posix())
-        # Reject invalid inputs before hashing and syncing the whole audiobook.
+            relative = output.relative_to(self.stage(run_id, book.id))
+        except ValueError as error:
+            raise IntegrityFailure("Audiobook candidate must be in owned staging") from error
+        safe_path(self.stage(run_id, book.id), relative.as_posix())
         try:
             check_contents(book, sources, cover, normalization)
-        except ValueError as exc:
-            raise IntegrityFailure("Cannot publish invalid audiobook metadata") from exc
+        except ValueError as error:
+            raise IntegrityFailure("Cannot publish invalid audiobook metadata") from error
         for asset in [*sources, *([cover] if cover else [])]:
             self.file_checks.check(self.asset_path(asset), asset)
         sha, size = hash_file(output)
@@ -826,153 +788,145 @@ class Store:
             raise IntegrityFailure("Audiobook candidate must not alias another file")
         with output.open("r+b") as stream:
             sync_file(stream.fileno())
-        generation = uuid.uuid4().hex
-        previous = self.current_manifest_path(book.id)
-        previous_id = previous.parent.name if previous else None
-        try:
-            manifest = Manifest(
-                schema=1,
-                representation="managed",
-                book=book,
-                sources=tuple(sources),
-                cover=cover,
-                audio=AudioRecord(sha256=sha, size=size),
-                settings=settings,
-                normalization=normalization,
-                tools=tool_versions or {},
-                generation_id=generation,
-                run_id=run_id,
-                previous_generation=previous_id,
-                build_fingerprint=build_fingerprint(book, sources, cover, settings, normalization),
-            )
-        except ValueError as exc:
-            raise IntegrityFailure("Cannot publish invalid audiobook metadata") from exc
-        staging = self.stage(run_id, book.id) / ("generation-" + generation)
+        manifest = Manifest(
+            schema=1,
+            representation="managed",
+            book=book,
+            sources=tuple(sources),
+            cover=cover,
+            audio=AudioRecord(sha256=sha, size=size),
+            settings=settings,
+            normalization=normalization,
+            tools=tool_versions or {},
+            run_id=run_id,
+            build_fingerprint=build_fingerprint(book, sources, cover, settings, normalization),
+        )
+        operation = uuid.uuid4().hex
+        staging = self.stage(run_id, book.id) / ("publication-" + operation)
         ensure_directory(staging)
-        # Consume the owned candidate, preserving its allocation and keeping
-        # published generations on distinct inodes. An interruption before the
-        # intent leaves resumable scratch, never a partially current generation.
         install_without_replacement(output, staging / "audiobook.m4b")
-        sync_directory(staging)
         sync_directory(output.parent)
-        write_json(staging / "manifest.json", manifest.model_dump(mode="json"))
         sync_directory(staging)
+        write_json(staging / "manifest.json", manifest.model_dump(mode="json"))
+        previous = self.manifest_path(book.id)
+        prior_download = self._download_links().get(book.id)
         intent = {
-            "id": generation,
+            "id": operation,
             "book": book.id,
             "run": run_id,
-            "previous": previous_id,
             "staging": staging.relative_to(self.root).as_posix(),
             "manifest_hash": hash_file(staging / "manifest.json")[0],
+            "previous_manifest": hash_file(previous)[0] if previous else None,
+            "previous_download": prior_download.model_dump(mode="json") if prior_download else None,
         }
-        write_json(self.root / "publications" / (generation + ".json"), intent)
-        with self.db:
-            self.db.execute(
-                "INSERT INTO publication_intents VALUES(?,?,?)", (generation, json.dumps(intent), "Prepared")
-            )
+        write_json(self.root / "publications" / (operation + ".json"), intent)
         self.fault_hook("publication_prepared")
         self._finish_publication(intent)
-        return self.generation(book.id, generation)
+        result = self.manifest_path(book.id)
+        if result is None or read_manifest(result).build_fingerprint != manifest.build_fingerprint:
+            raise IntegrityFailure("Publication did not install the requested backup")
+        return result
 
     def _finish_publication(self, intent):
-        book, generation = identifier(intent["book"]), identifier(intent["id"])
-        destination = self.generation(book, generation).parent
+        book, operation = identifier(intent["book"]), identifier(intent["id"])
+        journal = safe_path(self.root, f"publications/{operation}.json")
         staging = safe_path(self.root, intent["staging"])
-        if not intent["staging"].startswith(f"staging/{identifier(intent['run'])}/{book}/"):
+        expected = f"staging/{identifier(intent['run'])}/{book}/publication-{operation}"
+        if intent["staging"] != expected:
             raise IntegrityFailure("Invalid publication staging ownership")
-        if not destination.exists():
-            if not staging.exists():
-                with self.db:
-                    self.db.execute(
-                        "UPDATE publication_intents SET status='Abandoned' WHERE id=?", (generation,)
-                    )
-                remove_file(self.root / "publications" / (generation + ".json"))
+        destination = safe_path(self.root, f"books/{book}/manifest.json")
+        current_hash = hash_file(destination)[0] if destination.exists() else None
+        if current_hash not in (intent["previous_manifest"], intent["manifest_hash"]):
+            self.warnings.append("Publication superseded by a newer backup; current files preserved")
+            remove_file(journal)
+            return
+        if current_hash == intent["manifest_hash"]:
+            manifest = read_manifest(destination)
+            target = self.visible_audiobook(destination)
+        else:
+            if not (staging / "manifest.json").exists():
                 self.warnings.append("Missing publication candidate discarded; build can be retried")
+                remove_file(journal)
                 return
             if hash_file(staging / "manifest.json")[0] != intent["manifest_hash"]:
                 raise IntegrityFailure("Publication manifest differs from intent")
+            try:
+                manifest = Manifest.model_validate_json((staging / "manifest.json").read_bytes())
+            except ValueError as error:
+                raise IntegrityFailure("Invalid publication manifest") from error
+            if (
+                manifest.book.id != book
+                or manifest.run_id != intent["run"]
+                or manifest.representation != "managed"
+            ):
+                raise IntegrityFailure("Publication identity mismatch")
+            for asset in manifest.assets:
+                self.file_checks.check(self.asset_path(asset), asset)
+            target = self._install_audiobook(manifest, staging / "audiobook.m4b")
+            self.fault_hook("publication_installed")
             ensure_directory(destination.parent)
-            install_without_replacement(staging, destination)
-            sync_directory(staging.parent)
-            sync_directory(destination.parent)
-        if hash_file(destination / "manifest.json")[0] != intent["manifest_hash"]:
-            raise IntegrityFailure("Installed manifest differs from intent")
-        manifest = self.verify(destination / "manifest.json")
-        self.fault_hook("publication_installed")
+            write_json(destination, manifest.model_dump(mode="json"))
+            self.fault_hook("publication_current")
+        self.verify(destination)
         with self.db:
+            self.db.execute("INSERT OR REPLACE INTO backups VALUES(?,?)", (book, manifest.model_dump_json()))
             self.db.execute(
-                "INSERT OR REPLACE INTO generations VALUES(?,?,?)",
-                (book, generation, manifest.model_dump_json()),
-            )
-            self.db.execute(
-                "INSERT OR REPLACE INTO publication_intents VALUES(?,?,?)",
-                (generation, json.dumps(intent), "Available"),
+                "INSERT OR REPLACE INTO run_backups VALUES(?,?,?)",
+                (manifest.run_id, book, manifest.build_fingerprint),
             )
         self.fault_hook("publication_available")
-        current = self.current_manifest_path(book)
-        current_id = current.parent.name if current else None
-        if current_id not in (intent["previous"], generation):
-            with self.db:
-                self.db.execute("UPDATE publication_intents SET status='Conflict' WHERE id=?", (generation,))
-            remove_file(self.root / "publications" / (generation + ".json"))
-            self.warnings.append("Publication conflict: current generation preserved")
-            return
-        if current_id != generation:
-            write_bytes(self.root / "books" / book / "CURRENT", (generation + "\n").encode())
-        self.fault_hook("publication_current")
-        self.expose_audiobook(destination / "manifest.json")
-        with self.db:
-            self.db.execute("UPDATE publication_intents SET status='Finalized' WHERE id=?", (generation,))
-        remove_file(self.root / "publications" / (generation + ".json"))
+        previous = (
+            DownloadRecord.model_validate(intent["previous_download"])
+            if intent["previous_download"]
+            else None
+        )
+        if previous and previous.filename != target.name:
+            shared = any(
+                record.filename == previous.filename
+                for key, record in self._download_links().items()
+                if key != book
+            )
+            old = self._visible_path(previous)
+            if not shared and old.is_file() and hash_file(old) == (previous.sha256, previous.size):
+                remove_file(old)
+        if staging.exists():
+            shutil.rmtree(staging)
+            sync_directory(staging.parent)
+        remove_file(journal)
         self.fault_hook("publication_finalized")
 
-    def expose_audiobook(self, path: Path) -> Path:
-        """Install a verified user copy; a checksum, never its name, proves identity.
-
-        The immutable generation remains the recovery source. All bookkeeping
-        and copy candidates live in hidden storage, never beside user media.
-        """
-        self._require()
-        manifest = read_manifest(path)
-        if managed_root(path, manifest) != self.root:
-            raise IntegrityFailure("Cannot expose a generation from another backup")
+    def _find_audiobook(self, manifest: Manifest) -> Path | None:
         record = manifest.audio
-        source = path.parent / record.path
-        self.file_checks.check(source, record)
-        links = self._download_links()
-        book_id = manifest.book.id
-        prior = links.get(book_id)
-
-        def matches(candidate):
-            if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size != record.size:
-                return False
+        prior = self._download_links().get(manifest.book.id)
+        candidates = ([self._visible_path(prior)] if prior else []) + sorted(self.download_root.glob("*"))
+        for target in candidates:
+            if target.suffix.lower() != ".m4b" or target.is_symlink() or not target.is_file():
+                continue
+            if target.stat().st_size != record.size:
+                continue
             try:
-                self.file_checks.check(candidate, record)
-                return True
+                self.file_checks.check(target, record)
+                return target
             except IntegrityFailure:
-                return False
+                continue
+        return None
 
-        obsolete = None
-        if prior and prior.sha256 != record.sha256:
-            old = self._visible_path(prior)
-            if old.is_file() and hash_file(old) == (prior.sha256, prior.size):
-                obsolete = old
-        target = None
-        if prior and prior.sha256 == record.sha256:
-            candidate = self._visible_path(prior)
-            if matches(candidate):
-                target = candidate
+    def _link_audiobook(self, manifest: Manifest, target: Path):
+        links = self._download_links()
+        links[manifest.book.id] = DownloadRecord(
+            filename=target.name, sha256=manifest.audio.sha256, size=manifest.audio.size
+        )
+        self._save_download_links(links)
+
+    def _install_audiobook(self, manifest: Manifest, candidate: Path) -> Path:
+        if candidate.exists():
+            self.file_checks.check(candidate, manifest.audio)
+        target = self._find_audiobook(manifest)
         if target is None:
-            for candidate in sorted(self.download_root.iterdir()):
-                if candidate.suffix.lower() != ".m4b":
-                    continue
-                if matches(candidate):
-                    target = candidate
-                    break
-        if target is None:
+            if not candidate.exists():
+                raise IntegrityFailure("Publication has neither a candidate nor an installed audiobook")
             book = manifest.book
             name = unicodedata.normalize("NFC", f"{book.author or 'Unknown author'} - {book.title}")
-            # Leave room for the extension and a collision suffix.
             name = sanitize_filename(
                 name.strip(" ."),
                 replacement_text="_",
@@ -985,53 +939,33 @@ class Store:
             number = 0
             while target.exists() or target.is_symlink():
                 number += 1
-                target = safe_path(self.download_root, f"{name} [{book_id[:12]}-{number}].m4b")
-            candidate = self.visible_copy_directory / "audiobook.tmp"
-            remove_file(candidate)
-            if shutil.disk_usage(self.download_root).free < record.size:
-                raise StorageFailure(
-                    "Not enough free space for the visible audiobook copy; retry after freeing space"
-                )
-            try:
-                copy_file(source, candidate)
-            except OSError as exc:
-                remove_file(candidate)
-                raise StorageFailure(
-                    "Could not copy the completed audiobook into the download folder"
-                ) from exc
-            self.file_checks.check(candidate, record)
+                target = safe_path(self.download_root, f"{name} [{book.id[:12]}-{number}].m4b")
             install_without_replacement(candidate, target)
-            sync_directory(self.visible_copy_directory)
+            sync_directory(candidate.parent)
             sync_directory(self.download_root)
             self.fault_hook("visible_file_installed")
-        if obsolete is not None and obsolete != target:
-            assert prior is not None
-            # Recheck ownership immediately before replacing a previous visible copy.
-            if hash_file(obsolete) == (prior.sha256, prior.size):
-                from .filesystem import replace_file
+        elif candidate.exists():
+            remove_file(candidate)
+        self._link_audiobook(manifest, target)
+        return target
 
-                replace_file(target, obsolete)
-                sync_directory(self.download_root)
-                target = obsolete
-        links[book_id] = DownloadRecord(
-            filename=target.name, generation_id=manifest.generation_id, sha256=record.sha256, size=record.size
-        )
-        self._save_download_links(links)
+    def relink_audiobook(self, path: Path) -> Path:
+        self._require()
+        manifest = read_manifest(path)
+        target = self._find_audiobook(manifest)
+        if target is None:
+            raise IntegrityFailure("Finished audiobook is missing or modified; download it again")
+        self._link_audiobook(manifest, target)
         return target
 
     def visible_audiobook(self, path: Path, *, verify: bool = True) -> Path:
-        """Resolve a previously reconciled user copy without trusting its name."""
         self._require(False)
         manifest = read_manifest(path)
-        links = self._download_links()
-        record = links[manifest.book.id]
-        if record.generation_id != manifest.generation_id:
-            raise IntegrityFailure("Visible audiobook belongs to a different generation")
-        target = self._visible_path(record)
+        target = resolve_audio(path, manifest)
         if verify:
             self.file_checks.check(target, manifest.audio)
         elif not target.is_file() or target.stat().st_size != manifest.audio.size:
-            raise IntegrityFailure("Visible audiobook is missing or has changed size")
+            raise IntegrityFailure("Finished audiobook is missing or has changed size")
         return target
 
     def reconcile(self):
@@ -1049,7 +983,15 @@ class Store:
                     required = (
                         ("id", "book", "run", "asset", "scratch")
                         if directory == "adoptions"
-                        else ("id", "book", "run", "previous", "staging", "manifest_hash")
+                        else (
+                            "id",
+                            "book",
+                            "run",
+                            "previous_manifest",
+                            "previous_download",
+                            "staging",
+                            "manifest_hash",
+                        )
                     )
                     if (
                         not isinstance(value, dict)
@@ -1090,17 +1032,17 @@ class Store:
                 self._finish_split(intent)
             except (IntegrityFailure, StorageFailure, OSError, ValueError, KeyError, TypeError) as error:
                 self.warnings.append(f"Run split remains pending: {error}")
-        for path in sorted((self.root / "books").glob("*/generations/*/manifest.json")):
+        for path in sorted((self.root / "books").glob("*/manifest.json")):
             try:
                 manifest = read_manifest(path)
             except (IntegrityFailure, OSError) as error:
-                self.warnings.append(f"Generation metadata unavailable: {error}")
+                self.warnings.append(f"Backup metadata unavailable: {error}")
                 continue
             book = manifest.book.id
             with self.db:
                 self.db.execute(
-                    "INSERT OR IGNORE INTO generations VALUES(?,?,?)",
-                    (book, manifest.generation_id, manifest.model_dump_json()),
+                    "INSERT OR IGNORE INTO backups VALUES(?,?)",
+                    (book, manifest.model_dump_json()),
                 )
                 for record in manifest.assets:
                     self.db.execute(
@@ -1111,30 +1053,13 @@ class Store:
                             "INSERT OR IGNORE INTO associations VALUES(?,?,?,?)",
                             (book, record.source_key, record.sha256, record.model_dump_json()),
                         )
-        # Opening the root is not an integrity scan. Keep per-book damage
-        # repairable and never infer CURRENT from timestamps.
-        missing_current = False
-        for bookdir in (self.root / "books").iterdir():
-            if not bookdir.is_dir() or not any((bookdir / "generations").glob("*/manifest.json")):
-                continue
             try:
-                current = self.current_manifest_path(bookdir.name)
-                if current is None:
-                    missing_current = True
-                    self.warnings.append("CURRENT missing; explicit repair required")
-                    continue
+                self.visible_audiobook(path, verify=False)
+            except (IntegrityFailure, OSError, ValueError, KeyError):
                 try:
-                    self.visible_audiobook(current, verify=False)
-                except (IntegrityFailure, OSError, ValueError, KeyError):
-                    self.expose_audiobook(current)
-            except (IntegrityFailure, StorageFailure, OSError, ValueError) as error:
-                self.warnings.append(f"Book needs attention: {error}")
-        if missing_current:
-            self.db.execute("INSERT OR IGNORE INTO storage_meta VALUES('cleanup_disabled','missing CURRENT')")
-        else:
-            self.db.execute(
-                "DELETE FROM storage_meta WHERE key='cleanup_disabled' AND value='missing CURRENT'"
-            )
+                    self.relink_audiobook(path)
+                except (IntegrityFailure, StorageFailure, OSError, ValueError) as error:
+                    self.warnings.append(f"Audiobook needs attention: {error}")
         with self.db:
             self.db.execute("UPDATE runs SET status='Resumable' WHERE status='Active'")
 
@@ -1148,16 +1073,7 @@ class Store:
 
     def _finish_cleanup(self, intent):
         """Replay only previously authorized deletions after a cleanup crash."""
-        groups = {
-            key: [safe_path(self.root, rel) for rel in intent[key]]
-            for key in ("generations", "assets", "staging")
-        }
-        for path in groups["generations"]:
-            parts = path.relative_to(self.root).parts
-            if len(parts) != 4 or parts[0] != "books" or parts[2] != "generations":
-                raise IntegrityFailure("Invalid cleanup generation intent")
-            identifier(parts[1])
-            identifier(parts[3])
+        groups = {key: [safe_path(self.root, rel) for rel in intent[key]] for key in ("assets", "staging")}
         for path in groups["assets"]:
             parts = path.relative_to(self.root).parts
             if (
@@ -1173,14 +1089,6 @@ class Store:
                 raise IntegrityFailure("Invalid cleanup staging intent")
             identifier(parts[1])
         with self.db:
-            for path in groups["generations"]:
-                self.db.execute(
-                    "DELETE FROM run_generations WHERE book=? AND generation=?",
-                    (path.parent.parent.name, path.name),
-                )
-                self.db.execute(
-                    "DELETE FROM generations WHERE book=? AND id=?", (path.parent.parent.name, path.name)
-                )
             for path in groups["assets"]:
                 self.db.execute("DELETE FROM associations WHERE sha=?", (path.name,))
                 self.db.execute("DELETE FROM assets WHERE sha=?", (path.name,))
@@ -1219,14 +1127,8 @@ class Store:
         for directory in ("adoptions", "publications", "splits", "deletions"):
             if any((self.root / directory).glob("*.json")):
                 raise StorageFailure("Resolve pending file transactions before resetting recovery")
-        for bookdir in (self.root / "books").iterdir():
-            if bookdir.is_dir() and any((bookdir / "generations").glob("*/manifest.json")):
-                current = self.current_manifest_path(bookdir.name)
-                if current is None:
-                    raise StorageFailure(
-                        "Repair or delete books with missing CURRENT before resetting recovery"
-                    )
-                read_manifest(current)
+        for path in (self.root / "books").glob("*/manifest.json"):
+            read_manifest(path)
         with self.db:
             self.db.execute("UPDATE runs SET status='Abandoned' WHERE status IN ('Active','Resumable')")
             self.db.execute("DELETE FROM storage_meta WHERE key='cleanup_disabled'")
@@ -1244,44 +1146,14 @@ class Store:
             for name in ("adoptions", "publications", "splits", "deletions")
         ):
             raise StorageFailure("Cleanup requires all recovery journals to be reconciled")
-        retained: set[tuple[str, str]] = set()
-        remove_generations: list[Path] = []
         referenced: set[str] = set()
-        resumable = {
-            row[0] for row in self.db.execute("SELECT id FROM runs WHERE status IN ('Active','Resumable')")
-        }
-        for (raw,) in self.db.execute("SELECT value FROM publication_intents WHERE status='Finalized'"):
-            intent = json.loads(raw)
-            if intent["run"] in resumable:
-                retained.add((identifier(intent["book"]), identifier(intent["id"])))
-        for run, book, generation in self.db.execute("SELECT run,book,generation FROM run_generations"):
-            if run in resumable:
-                retained.add((identifier(book), identifier(generation)))
-        for bookdir in (self.root / "books").iterdir():
-            if not bookdir.is_dir():
-                continue
-            book_removals = []
+        for path in (self.root / "books").glob("*/manifest.json"):
             try:
-                current = self.current_manifest_path(bookdir.name)
-                if current:
-                    value = read_manifest(current)
-                    retained.add((bookdir.name, value.generation_id))
-                    if value.previous_generation:
-                        read_manifest(self.generation(bookdir.name, value.previous_generation))
-                        retained.add((bookdir.name, identifier(value.previous_generation)))
-                for path in (bookdir / "generations").glob("*/manifest.json"):
-                    value = read_manifest(path)
-                    if (bookdir.name, value.generation_id) in retained:
-                        referenced.update(a.sha256 for a in value.sources)
-                        if value.cover:
-                            referenced.add(value.cover.sha256)
-                    else:
-                        book_removals.append(path.parent)
+                manifest = read_manifest(path)
+                referenced.update(asset.sha256 for asset in manifest.assets)
             except (IntegrityFailure, OSError, ValueError) as error:
-                self.warnings.append(f"Retention skipped damaged book: {error}")
+                self.warnings.append(f"Cleanup skipped damaged book metadata: {error}")
                 referenced.update(row[0] for row in self.db.execute("SELECT sha FROM assets"))
-                continue
-            remove_generations.extend(book_removals)
         pending = self.db.execute(
             "SELECT p.sha FROM pins p JOIN runs r ON r.id=p.run WHERE r.status IN ('Active','Resumable')"
         ).fetchall()
@@ -1299,14 +1171,13 @@ class Store:
             for row in self.db.execute("SELECT id FROM runs WHERE status IN ('Abandoned','Published')")
         ]
         staging = [p for p in staging if p.exists()]
-        paths = [*remove_generations, *remove_assets, *staging]
+        paths = [*remove_assets, *staging]
         total = sum(
             p.stat().st_size if p.is_file() else sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
             for p in paths
         )
         result = {
             "apply": apply,
-            "generations": len(remove_generations),
             "assets": len(remove_assets),
             "staging": len(staging),
             "bytes": total,
@@ -1318,7 +1189,6 @@ class Store:
             intent = {
                 key: [p.relative_to(self.root).as_posix() for p in values]
                 for key, values in [
-                    ("generations", remove_generations),
                     ("assets", remove_assets),
                     ("staging", staging),
                 ]
@@ -1358,7 +1228,7 @@ class Store:
             selected.update(entry["id"] for entry in run["settings"].get("entries", []))
             for pending_book in selected:
                 try:
-                    completed = self.completed_generation(run["id"], pending_book)
+                    completed = self.completed_backup(run["id"], pending_book)
                 except IntegrityFailure:
                     completed = None
                 if completed is not None:
@@ -1374,7 +1244,7 @@ class Store:
                     )
                 )
         candidates: set[str] = set()
-        for path in (self.root / "books" / identifier(book_id)).glob("generations/*/manifest.json"):
+        for path in (self.root / "books" / identifier(book_id)).glob("manifest.json"):
             candidates.update(record.sha256 for record in read_manifest(path).sources)
         count = 0
         for sha in candidates - protected:
@@ -1409,16 +1279,7 @@ class Store:
         }
 
     def _download_links(self) -> dict[str, DownloadRecord]:
-        path = safe_path(self.root, "downloads.json")
-        if not path.exists():
-            return {}
-        try:
-            values = json.loads(path.read_text("utf-8"))
-            if not isinstance(values, dict):
-                raise ValueError("Expected an audiobook index")
-            return {identifier(key): DownloadRecord.model_validate(value) for key, value in values.items()}
-        except (ValueError, TypeError) as error:
-            raise IntegrityFailure("Invalid visible audiobook index") from error
+        return read_download_links(self.layout)
 
     def _save_download_links(self, links: dict[str, DownloadRecord]):
         write_json(
@@ -1427,26 +1288,14 @@ class Store:
         )
 
     def _visible_path(self, record: DownloadRecord) -> Path:
-        path = safe_path(self.download_root, record.filename)
-        if path.parent != self.download_root:
-            raise IntegrityFailure("Invalid visible audiobook filename")
-        return path
+        return download_path(self.layout, record)
 
     def _prepare_deletion(self, entry: LibraryEntry, preserve_run: str | None) -> DeletionIntent:
         directory = safe_path(self.root, f"books/{entry.id}")
-        generations = (
-            tuple(
-                sorted(
-                    identifier(path.name) for path in (directory / "generations").iterdir() if path.is_dir()
-                )
-            )
-            if (directory / "generations").exists()
-            else ()
-        )
         publications = tuple(
-            identifier(row["id"])
-            for row in self.db.execute("SELECT id,value FROM publication_intents")
-            if json.loads(row["value"])["book"] == entry.id
+            identifier(path.stem)
+            for path in (self.root / "publications").glob("*.json")
+            if json.loads(path.read_text("utf-8"))["book"] == entry.id
         )
         assets: set[str] = set()
         for table in ("associations", "run_sources", "run_covers"):
@@ -1454,26 +1303,20 @@ class Store:
                 json.loads(row["value"])["sha256"]
                 for row in self.db.execute(f"SELECT value FROM {table} WHERE book=?", (entry.id,))
             )
-        for path in directory.glob("generations/*/manifest.json"):
+        path = directory / "manifest.json"
+        if path.exists():
             try:
                 manifest = read_manifest(path)
                 assets.update(asset.sha256 for asset in manifest.assets)
-            except IntegrityFailure:
-                pass  # Unknown objects remain untouched; explicit deletion remains possible.
-        try:
-            current = self.current_manifest_path(entry.id)
-            if current and PreviewCache(self.download_root).read(entry) is None:
-                manifest = read_manifest(current)
-                cover = manifest.cover
-                artwork = (
-                    resolve_record(current, manifest, cover).read_bytes()
-                    if cover and cover.size <= MAX_COVER_BYTES
-                    else b""
-                )
-                PreviewCache(self.download_root).save(entry, Preview(manifest.book, artwork))
-        except (BackupError, OSError, ValueError) as error:
-            self.warnings.append(f"Book details could not be preserved: {error}")
-        pointer = safe_path(directory, "CURRENT")
+                if PreviewCache(self.download_root).read(entry) is None:
+                    artwork = (
+                        resolve_record(path, manifest, manifest.cover).read_bytes()
+                        if manifest.cover and manifest.cover.size <= MAX_COVER_BYTES
+                        else b""
+                    )
+                    PreviewCache(self.download_root).save(entry, Preview(manifest.book, artwork))
+            except (BackupError, OSError, ValueError) as error:
+                self.warnings.append(f"Book details could not be preserved: {error}")
         download = self._download_links().get(entry.id)
         visible = self._visible_path(download) if download else None
         evidence = None
@@ -1482,11 +1325,10 @@ class Store:
             evidence = FileEvidence(sha256=sha, size=size)
         return DeletionIntent(
             book_id=entry.id,
-            generations=generations,
             publications=publications,
             runs=tuple(sorted(self._book_runs(entry.id, preserve_run))),
             assets=tuple(sorted(assets)),
-            current_sha256=hash_file(pointer)[0] if pointer.exists() else None,
+            manifest_sha256=hash_file(path)[0] if path.exists() else None,
             download=download,
             visible=evidence,
             preserve_run=preserve_run,
@@ -1515,25 +1357,22 @@ class Store:
         if path.stem != book_id:
             raise IntegrityFailure("Deletion intent identity mismatch")
         directory = safe_path(self.root, f"books/{book_id}")
-        generations = (
-            {identifier(item.name) for item in (directory / "generations").iterdir() if item.is_dir()}
-            if (directory / "generations").exists()
-            else set()
-        )
-        pointer = safe_path(directory, "CURRENT")
-        pointer_changed = pointer.exists() and hash_file(pointer)[0] != intent.current_sha256
+        manifest_path = safe_path(directory, "manifest.json")
+        manifest_changed = manifest_path.exists() and hash_file(manifest_path)[0] != intent.manifest_sha256
         new_runs = self._book_runs(book_id, intent.preserve_run) - set(intent.runs)
-        if generations - set(intent.generations) or pointer_changed or new_runs:
+        if manifest_changed or new_runs:
             self.warnings.append("Pending deletion superseded by newer book work; newer files preserved")
             remove_file(path)
             return
-        if intent.download and intent.visible:
+        links = self._download_links()
+        shared = {record.filename for key, record in links.items() if key != book_id}
+        if intent.download and intent.visible and intent.download.filename not in shared:
             visible = self._visible_path(intent.download)
             if visible.exists():
                 if hash_file(visible) == (intent.visible.sha256, intent.visible.size):
                     remove_file(visible)
                 else:
-                    self.warnings.append("Changed visible audiobook preserved during deletion recovery")
+                    self.warnings.append("Changed audiobook preserved during deletion recovery")
         if directory.exists():
             shutil.rmtree(directory)
             sync_directory(directory.parent)
@@ -1544,13 +1383,13 @@ class Store:
                 shutil.rmtree(stage)
                 sync_directory(stage.parent)
         # Only publication intents frozen into this deletion may be removed.
-        for generation in intent.publications:
-            remove_file(safe_path(self.root, f"publications/{generation}.json"))
+        for operation in intent.publications:
+            remove_file(safe_path(self.root, f"publications/{operation}.json"))
         with self.db:
-            for table in ("associations", "generations"):
+            for table in ("associations", "backups"):
                 self.db.execute(f"DELETE FROM {table} WHERE book=?", (book_id,))
             for run_id in intent.runs:
-                for table in ("run_sources", "run_covers", "run_generations"):
+                for table in ("run_sources", "run_covers", "run_backups"):
                     self.db.execute(f"DELETE FROM {table} WHERE book=? AND run=?", (book_id, run_id))
                 if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='work_jobs'").fetchone():
                     self.db.execute("DELETE FROM work_jobs WHERE book_id=? AND run_id=?", (book_id, run_id))
@@ -1564,8 +1403,6 @@ class Store:
                     "UPDATE runs SET snapshot=?,status=? WHERE id=?",
                     (json.dumps({"books": books, "settings": settings}), status, run_id),
                 )
-            for generation in intent.publications:
-                self.db.execute("DELETE FROM publication_intents WHERE id=?", (generation,))
         self.fault_hook("deletion_database_updated")
         links = self._download_links()
         if intent.download and links.get(book_id) == intent.download:
@@ -1581,7 +1418,7 @@ class Store:
             referenced.update(
                 json.loads(row["value"])["sha256"] for row in self.db.execute(f"SELECT value FROM {table}")
             )
-        for path in (self.root / "books").glob("*/generations/*/manifest.json"):
+        for path in (self.root / "books").glob("*/manifest.json"):
             try:
                 referenced.update(asset.sha256 for asset in read_manifest(path).assets)
             except IntegrityFailure:
