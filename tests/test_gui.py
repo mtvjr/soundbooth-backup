@@ -761,6 +761,19 @@ class GuiTests(unittest.TestCase):
         self.window._poll()
         self.assertEqual(self.window.error_label.text(), "Select an output first")
 
+    def test_background_failure_is_displayed_once_and_status_recovers(self):
+        message = "Synthetic library parse failure"
+        self.controller.state = replace(self.controller.state, phase="failed", message=message, error=message)
+        self.window._poll()
+        self.assertEqual(self.window.error_label.text(), message)
+        self.assertFalse(self.window.error_label.isHidden())
+        self.assertTrue(self.window.status.isHidden())
+        self.controller.state = replace(self.controller.state, phase="idle", message="Ready", error=None)
+        self.window._poll()
+        self.assertTrue(self.window.error_label.isHidden())
+        self.assertFalse(self.window.status.isHidden())
+        self.assertEqual(self.window.status.text(), "Ready")
+
     def test_help_logs_command_keeps_failures_visible_and_opens_with_keyboard(self):
         from PySide6.QtTest import QTest
 

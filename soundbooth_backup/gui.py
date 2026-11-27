@@ -137,14 +137,17 @@ class MainWindow(QMainWindow):
     def _show_failure(self, message: str) -> None:
         self.error_label.setText(message.splitlines()[0] if message else "")
         self.error_label.setToolTip(message)
+        self.error_label.setVisible(bool(message))
+        duplicate = bool(message) and self.status.text() in (message, message.splitlines()[0])
+        self.status.setVisible(not duplicate)
 
     def _show_error(self, error):
         if isinstance(error, (BackupError, ValueError, KeyError, OSError)):
             self._local_error = str(error)
         else:
             self._local_error = unexpected_failure(error, "desktop action")
-        self._show_failure(self._local_error)
         self.status.setText(self._local_error)
+        self._show_failure(self._local_error)
         return self._local_error
 
     def request_close(self, cancel=False):
