@@ -256,7 +256,7 @@ QT_QPA_PLATFORM=offscreen uv run --locked --extra gui python -m unittest discove
 
 Tests generate their own MP3/artwork fixtures and use mocked HTTP responses. They do not need your token or download purchased audio. The media tests need FFmpeg/ffprobe; inspect test skips if running without them.
 
-See [PLAN.md](PLAN.md) for architecture, [REVIEW.md](REVIEW.md) for review history, [AUDIO_SPIKE.md](AUDIO_SPIKE.md) for measured audio-pipeline evidence, and [VALIDATION.md](VALIDATION.md) for the final local checks and limitations.
+See [REVIEW.md](REVIEW.md) for review history, [AUDIO_SPIKE.md](AUDIO_SPIKE.md) for measured audio-pipeline evidence, and [VALIDATION.md](VALIDATION.md) for the final local checks and limitations.
 
 Unexpected programming failures show a short error and emit stack locations to the launching terminal. Diagnostics exclude exception payloads, local variables, and source text so they do not print session tokens or signed URLs. Expected operational errors retain their actionable messages.
 
