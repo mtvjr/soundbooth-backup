@@ -88,7 +88,8 @@ class FakeClient:
         on_headers=None,
         refresh_url=None,
     ):
-        started = time.monotonic()
+        # perf_counter retains sub-tick overlap evidence on Windows Python 3.12.
+        started = time.perf_counter()
         with self.mutex:
             self.calls.append((url, authenticated))
             self.active += 1
@@ -106,7 +107,7 @@ class FakeClient:
         finally:
             with self.mutex:
                 self.active -= 1
-                self.intervals.append((url, started, time.monotonic()))
+                self.intervals.append((url, started, time.perf_counter()))
 
 
 class FakeProvider:
@@ -138,12 +139,12 @@ class ObservedAudio(AudioTools):
         self.before_inspection = lambda: None
 
     def inspect_source(self, path, cancel=None):
-        start = time.monotonic()
+        start = time.perf_counter()
         try:
             self.before_inspection()
             return super().inspect_source(path, cancel)
         finally:
-            self.inspections.append((start, time.monotonic()))
+            self.inspections.append((start, time.perf_counter()))
 
 
 @unittest.skipUnless(
@@ -1218,9 +1219,9 @@ class ServiceTests(unittest.TestCase):
         impossible = replace(
             self.options, budget=self.options.budget.model_copy(update={"safety_bytes": 10**30})
         )
-        started = time.monotonic()
+        started = time.perf_counter()
         report = self.run_backup(options=impossible)
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertLess(time.perf_counter() - started, 5)
         self.assertEqual(set(report.failures), {"b1", "b2"})
         self.assertTrue(all("BlockedCapacity" in message for message in report.failures.values()))
         self.assertFalse(self.provider.client.calls)
