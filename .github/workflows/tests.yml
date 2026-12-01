@@ -1,8 +1,39 @@
 name: Tests
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  QT_QPA_PLATFORM: offscreen
+  PYTHONDONTWRITEBYTECODE: '1'
+  UV_PYTHON: '3.14.10'
+  UV_MANAGED_PYTHON: '1'
 jobs:
+  quality:
+    name: Shared quality checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: '0.13.9'
+      - name: Install managed Python and locked tools
+        run: |
+          uv python install
+          uv sync --locked --extra gui --group attributions
+      - name: Check formatting and lint
+        run: |
+          uv run --locked --extra gui --group attributions ruff format --check soundbooth_backup tests tools
+          uv run --locked --extra gui --group attributions ruff check --no-cache soundbooth_backup tests tools
+      - name: Validate offline third-party notices
+        run: uv run --locked --extra gui --group attributions python tools/collect_attributions.py --validate
   test:
     strategy:
       fail-fast: false
@@ -10,13 +41,11 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-26, macos-latest]
         python: ['3.12.10', '3.13.17', '3.14.10', '3.15.2']
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     env:
-      QT_QPA_PLATFORM: offscreen
-      PYTHONDONTWRITEBYTECODE: '1'
       UV_PYTHON: ${{ matrix.python }}
-      UV_MANAGED_PYTHON: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux runtime tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg libegl1 libopengl0 libxkbcommon0
@@ -26,26 +55,42 @@ jobs:
       - name: Install macOS runtime tools
         if: runner.os == 'macOS'
         run: brew list --versions ffmpeg || brew install ffmpeg
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
-          version: "0.13.9"
-      - name: Install managed Python
-        run: uv python install
-      - name: Check dependency lock and install application
+          version: '0.13.9'
+      - name: Install managed Python and locked dependencies
         run: |
-          uv lock --check
+          uv python install
           uv sync --locked --extra gui --group attributions
-      - name: Check formatting and lint
-        run: |
-          uv run --locked --extra gui --group attributions ruff format --check soundbooth_backup tests tools
-          uv run --locked --extra gui --group attributions ruff check --no-cache soundbooth_backup tests tools
       - name: Check application types
         run: uv run --locked --extra gui --group attributions mypy --follow-imports=silent soundbooth_backup
-      - name: Validate offline third-party notices
-        run: uv run --locked --extra gui --group attributions python tools/collect_attributions.py --validate
       - name: Confirm audio tools
         run: |
           ffmpeg -version
           ffprobe -version
       - name: Run tests
         run: uv run --locked --extra gui --group attributions python -m unittest discover -s tests -q
+  build:
+    name: Package build and installation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: '0.13.9'
+      - name: Build source distribution and wheel
+        run: |
+          uv python install
+          uv build --no-sources
+      - name: Install wheel into an isolated environment
+        run: |
+          uv export --locked --no-dev --no-emit-project --output-file "$RUNNER_TEMP/runtime-requirements.txt"
+          uv venv "$RUNNER_TEMP/package-smoke"
+          uv pip install --python "$RUNNER_TEMP/package-smoke/bin/python" -r "$RUNNER_TEMP/runtime-requirements.txt" dist/*.whl
+          uv pip check --python "$RUNNER_TEMP/package-smoke/bin/python"
+      - name: Verify installed CLI and bundled resources outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/package-smoke/bin/soundbooth-backup" --help
+          "$RUNNER_TEMP/package-smoke/bin/python" -I -c "from importlib.resources import files; from soundbooth_backup.attributions import AttributionLibrary; AttributionLibrary().validate(); assert files('soundbooth_backup').joinpath('assets/book.svg').read_bytes()"
