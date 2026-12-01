@@ -1,0 +1,2 @@
+# Preserve producer inventories and checksum-verified upstream documents byte for byte.
+/soundbooth_backup/third_party/** -text

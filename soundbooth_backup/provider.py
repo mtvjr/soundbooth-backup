@@ -14,7 +14,13 @@ from urllib.parse import urljoin
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from .errors import ProviderSchemaChanged, SourceChanged, UnavailableContent, PersistentNetworkFailure, InvalidMedia
+from .errors import (
+    ProviderSchemaChanged,
+    SourceChanged,
+    UnavailableContent,
+    PersistentNetworkFailure,
+    InvalidMedia,
+)
 from .models import STRICT, Book, Chapter, Duration, LibraryEntry, NonEmptyText, StableID, Title, identifier
 from .network import NetworkClient, validate_url
 from .synopsis import Synopsis, SynopsisState, store_url, parse_synopsis
@@ -198,8 +204,12 @@ class SoundboothProvider:
             raise ProviderSchemaChanged("Library page is not valid UTF-8") from None
 
     def book(
-        self, book_id: str, entry: LibraryEntry | None = None, no_cover: bool = False,
-        *, enrich: bool = True,
+        self,
+        book_id: str,
+        entry: LibraryEntry | None = None,
+        no_cover: bool = False,
+        *,
+        enrich: bool = True,
     ) -> RemoteBook:
         try:
             identifier(book_id)
@@ -262,13 +272,24 @@ class SoundboothProvider:
         try:
             target = store_url(url)
             page = self.client.bytes(
-                target, authenticated=False, expected_types=("text/html",),
-                max_bytes=8 * 1024**2, redirect_validator=store_url,
+                target,
+                authenticated=False,
+                expected_types=("text/html",),
+                max_bytes=8 * 1024**2,
+                redirect_validator=store_url,
             ).decode("utf-8")
             text = parse_synopsis(page, book_id, target)
             return Synopsis("found" if text.strip() else "absent", text)
-        except (UnavailableContent, ProviderSchemaChanged, PersistentNetworkFailure, InvalidMedia, UnicodeError):
-            return Synopsis("unavailable", warnings=("Episode synopsis unavailable; audio backup can continue.",))
+        except (
+            UnavailableContent,
+            ProviderSchemaChanged,
+            PersistentNetworkFailure,
+            InvalidMedia,
+            UnicodeError,
+        ):
+            return Synopsis(
+                "unavailable", warnings=("Episode synopsis unavailable; audio backup can continue.",)
+            )
 
     def refresh(self, frozen: Book, entry: LibraryEntry | None = None) -> RemoteBook:
         fresh = self.book(frozen.id, entry=entry, no_cover=not frozen.cover_required, enrich=False)

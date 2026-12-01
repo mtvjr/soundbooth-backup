@@ -386,7 +386,8 @@ class DesktopController:
                     except (BackupError, OSError, ValueError):
                         pass
                 if (
-                    preview is None or preview.cover_pending
+                    preview is None
+                    or preview.cover_pending
                     or (
                         not preview.book.description.strip()
                         and (refresh_synopses or preview.synopsis_state == "unattempted")

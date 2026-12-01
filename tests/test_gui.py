@@ -2454,9 +2454,11 @@ class GuiTests(unittest.TestCase):
             LibraryEntry(id="two", title="Episode Two", series="Example", ordinal="2"),
         )
         self.controller.state = replace(
-            self.controller.state, entries=entries,
-            local_backups=tuple(LocalBackup(entry, audiobook=Path("/synthetic") / (entry.id + ".m4b"))
-                                for entry in entries),
+            self.controller.state,
+            entries=entries,
+            local_backups=tuple(
+                LocalBackup(entry, audiobook=Path("/synthetic") / (entry.id + ".m4b")) for entry in entries
+            ),
         )
         self.window._poll()
         pane = self.window.library
@@ -2467,8 +2469,10 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.controller.calls[-1][1][0], ["two", "ten"])
         text = confirm.call_args.args[1]
         self.assertLess(text.index("Episode Two"), text.index("Episode Ten"))
-        with (patch.object(pane, "_confirm_destructive", return_value=True) as confirm,
-              patch.object(pane, "_backup") as backup):
+        with (
+            patch.object(pane, "_confirm_destructive", return_value=True) as confirm,
+            patch.object(pane, "_backup") as backup,
+        ):
             pane._replace_backups()
         text = confirm.call_args.args[1]
         self.assertLess(text.index("Episode Two"), text.index("Episode Ten"))

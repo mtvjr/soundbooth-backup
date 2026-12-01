@@ -41,10 +41,16 @@ class PreviewTests(unittest.TestCase):
 
                 def book(book_id, entry=None, calls=order):
                     calls.append(book_id)
-                    return RemoteBook(Book(
-                        id=book_id, title=entry.title, description="Synthetic synopsis",
-                        chapters=(Chapter(id="c", title="Scene", duration_seconds=1),),
-                    ), {}, None)
+                    return RemoteBook(
+                        Book(
+                            id=book_id,
+                            title=entry.title,
+                            description="Synthetic synopsis",
+                            chapters=(Chapter(id="c", title="Scene", duration_seconds=1),),
+                        ),
+                        {},
+                        None,
+                    )
 
                 try:
                     with patch("soundbooth_backup.desktop.SoundboothProvider") as provider:
@@ -198,13 +204,18 @@ class PreviewTests(unittest.TestCase):
                 root = Path(directory)
                 entry = LibraryEntry(id="book", title="Synthetic episode")
                 old = Book(
-                    id=entry.id, title="Previous snapshot title", description="Previously verified synopsis",
+                    id=entry.id,
+                    title="Previous snapshot title",
+                    description="Previously verified synopsis",
                     chapters=(Chapter(id="c", title="Old scene label", duration_seconds=1),),
                 )
-                current = old.model_copy(update={
-                    "title": "Current snapshot title", "description": description,
-                    "chapters": (old.chapters[0].model_copy(update={"title": "Current scene label"}),),
-                })
+                current = old.model_copy(
+                    update={
+                        "title": "Current snapshot title",
+                        "description": description,
+                        "chapters": (old.chapters[0].model_copy(update={"title": "Current scene label"}),),
+                    }
+                )
                 cache = PreviewCache(root)
                 manifest = root / "manifest-placeholder"
                 manifest.write_bytes(b"old frozen snapshot")
@@ -219,9 +230,14 @@ class PreviewTests(unittest.TestCase):
                     # cache hash invalidation, rebinding, and inspector update offline.
                     with (
                         patch("soundbooth_backup.desktop.manifest_ownership", return_value=nullcontext()),
-                        patch("soundbooth_backup.desktop.read_manifest",
-                              return_value=SimpleNamespace(book=current, cover=None)),
-                        patch("soundbooth_backup.desktop.NetworkClient", side_effect=AssertionError("No network")),
+                        patch(
+                            "soundbooth_backup.desktop.read_manifest",
+                            return_value=SimpleNamespace(book=current, cover=None),
+                        ),
+                        patch(
+                            "soundbooth_backup.desktop.NetworkClient",
+                            side_effect=AssertionError("No network"),
+                        ),
                     ):
                         controller._scan_previews(root, (entry,), {entry.id: manifest}, "", NetworkSettings())
                     rebound = cache.read(entry, backup=manifest)

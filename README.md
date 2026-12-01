@@ -244,6 +244,35 @@ Abandonment releases resumability pins; it does not itself remove completed back
 
 ## Development and validation
 
+The GitHub Actions workflow in `.github/workflows/tests.yml` tests Python 3.12–3.15
+on the latest GitHub-hosted Ubuntu, Windows, and macOS runner images, plus an
+explicit macOS 26 runner for the minimum supported Mac version (Apple Silicon).
+This produces 16 test jobs. The two Mac labels can temporarily resolve to the same
+OS release; the explicit target preserves minimum-version coverage as latest advances. Actions
+follow major release tags. Python patch versions, uv, and direct Python dependencies
+are pinned. `uv.lock`
+fixes transitive Python dependencies and artifact hashes; setuptools is pinned
+separately in `[build-system]` for isolated builds. Development checks use the
+locked `dev` dependency group, included by default by uv.
+
+Runner labels follow GitHub’s latest OS images rather than immutable VM images,
+and FFmpeg and native libraries installed through apt, Chocolatey, and Homebrew
+still follow their package repositories. Their full dependency trees are not frozen.
+The workflow prints FFmpeg/ffprobe versions for diagnosis. Python patch pins use
+versions available across all three platforms; older Python branches may have newer
+source-only security releases without matching runner binaries.
+
+To update dependencies, edit the exact versions in `pyproject.toml`, run `uv lock`,
+and validate the changes. Update Python patch versions, uv, and Action release tags
+in the workflow separately. Run local checks with the same locked tools:
+
+```bash
+uv sync --locked --extra gui --group attributions
+uv run --locked ruff format --check soundbooth_backup tests tools
+uv run --locked ruff check --no-cache soundbooth_backup tests tools
+uv run --locked --extra gui mypy --follow-imports=silent soundbooth_backup
+```
+
 ```bash
 uv run --locked python -m unittest discover -s tests -v
 
