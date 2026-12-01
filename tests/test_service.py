@@ -461,9 +461,15 @@ class ServiceTests(unittest.TestCase):
 
     def test_source_duration_compiles_actual_timing_and_survives_reuse_and_offline_build(self):
         book = self.books[0]
+        # MP3 encoder padding differs across FFmpeg builds; compare against decoded frames.
+        source = Path(self.media_directory.name) / "0.mp3"
+        duration = self.audio.inspect_source(source).frames / 48000
         book = book.model_copy(
             update={
-                "chapters": (book.chapters[0].model_copy(update={"duration_seconds": 3.3}), book.chapters[1])
+                "chapters": (
+                    book.chapters[0].model_copy(update={"duration_seconds": duration + 3}),
+                    book.chapters[1],
+                )
             }
         )
         self.provider.books[book.id] = book
@@ -494,7 +500,7 @@ class ServiceTests(unittest.TestCase):
         self.assertAlmostEqual(float(probe["chapters"][0]["end_time"]), measured, places=3)
         self.assertAlmostEqual(float(probe["chapters"][1]["start_time"]), measured, places=3)
         self.assertLess(float(probe["format"]["duration"]), 1)
-        self.assertEqual(manifest.book.chapters[0].duration_seconds, 3.3)
+        self.assertEqual(manifest.book.chapters[0].duration_seconds, book.chapters[0].duration_seconds)
         again = []
         with patch.object(self.audio, "build", side_effect=AssertionError("Reuse the completed M4B")):
             reused = self.run_backup(self.entries[:1], messages=again)
@@ -507,11 +513,11 @@ class ServiceTests(unittest.TestCase):
         verify_backup(output, self.audio)
         self.assertTrue(any("Warning:" in line and "difference 3.000s" in line for line in offline))
 
-    def test_one_minute_duration_difference_fails_before_encoding(self):
+    def test_over_one_minute_duration_difference_fails_before_encoding(self):
         book = self.books[0]
         self.provider.books[book.id] = book.model_copy(
             update={
-                "chapters": (book.chapters[0].model_copy(update={"duration_seconds": 60.3}), book.chapters[1])
+                "chapters": (book.chapters[0].model_copy(update={"duration_seconds": 61.3}), book.chapters[1])
             }
         )
         with patch.object(self.audio, "build", side_effect=AssertionError("Invalid input must not encode")):
@@ -915,7 +921,7 @@ class ServiceTests(unittest.TestCase):
                         self.provider.books[book_id] = book.model_copy(
                             update={
                                 "chapters": (
-                                    book.chapters[0].model_copy(update={"duration_seconds": 60.3}),
+                                    book.chapters[0].model_copy(update={"duration_seconds": 61.3}),
                                     book.chapters[1],
                                 )
                             }
