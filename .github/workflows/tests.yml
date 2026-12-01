@@ -13,12 +13,10 @@ jobs:
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONDONTWRITEBYTECODE: '1'
+      UV_PYTHON: ${{ matrix.python }}
+      UV_MANAGED_PYTHON: '1'
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-          check-latest: false
       - name: Install Linux runtime tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg libegl1 libopengl0 libxkbcommon0
@@ -31,6 +29,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.13.9"
+      - name: Install managed Python
+        run: uv python install
       - name: Check dependency lock and install application
         run: |
           uv lock --check
