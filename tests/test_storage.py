@@ -257,7 +257,7 @@ class StorageTests(unittest.TestCase):
                 store.create_run([], {})
 
     def test_shared_database_reads_support_folder_names_with_uri_characters(self):
-        root = self.base / "Books #1? archive 雪"
+        root = self.base / ("Books #1% archive 雪" if os.name == "nt" else "Books #1? archive 雪")
         with Store(root).lock() as store:
             run = store.create_run([self.book], {})
             store.set_run_status(run, "Resumable")

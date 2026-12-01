@@ -492,7 +492,7 @@ class AudioTools:
                     ]
                 )
                 start += evidence.frames
-            metadata.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            metadata.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
             candidate = Path(scratch) / "book.m4b"
             args = self._base() + ["-f", "s16le", "-ar", str(_RATE), "-ac", "2", "-i", "pipe:0"]
             if cover is not None:

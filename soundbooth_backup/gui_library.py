@@ -985,6 +985,13 @@ class LibraryPane(QWidget):
         layout.addLayout(status_row)
         layout.addLayout(progress_row)
         layout.addStretch()
+        # Uniform tree rows must accommodate native controls on every platform,
+        # including the progress line while it is temporarily hidden.
+        for widget in (bar, counter):
+            policy = widget.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            widget.setSizePolicy(policy)
+        item.setSizeHint(1, cell.minimumSizeHint())
         self.table.setItemWidget(item, 1, cell)
         return (bar, counter), (icon, stage)
 
