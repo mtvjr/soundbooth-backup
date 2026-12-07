@@ -37,9 +37,9 @@ def fixture_library(directory: Path) -> AttributionLibrary:
         inventory=AttributionText(path="python-licenses.json", sha256=hashlib.sha256(inventory).hexdigest()),
         supplemental=(component,),
     )
-    (directory / "manifest.json").write_text(manifest.model_dump_json())
+    (directory / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
     library = AttributionLibrary(directory)
-    (directory / "THIRD_PARTY_NOTICES.txt").write_text(library.notices())
+    (directory / "THIRD_PARTY_NOTICES.txt").write_text(library.notices(), encoding="utf-8")
     return library
 
 

@@ -26,7 +26,7 @@ if QT_AVAILABLE:
 
 
 class FakeController:
-    root = Path("/tmp/gui-fixture")
+    root = Path("/tmp/gui-fixture").absolute()
 
     def __init__(self):
         self.state = DesktopState(
@@ -641,7 +641,7 @@ class GuiTests(unittest.TestCase):
         QTest.qWait(650)
         self.assertEqual(self.controller.root, original)
         pane.settings_dialog.apply()
-        self.assertEqual(self.controller.root, Path("/tmp/synthetic-new-folder"))
+        self.assertEqual(self.controller.root, Path("/tmp/synthetic-new-folder").absolute())
 
     def test_bulk_and_native_group_selection_update_actions_once(self):
         from unittest.mock import patch
@@ -1048,8 +1048,8 @@ class GuiTests(unittest.TestCase):
         self.window._poll()
         self.assertEqual(self.controller.root, original)
         pane.settings_dialog.apply()
-        self.assertEqual(self.controller.root, Path("/tmp/draft-folder"))
-        self.assertEqual(self.controller.calls[-1], ("local", (Path("/tmp/draft-folder"),)))
+        self.assertEqual(self.controller.root, Path("/tmp/draft-folder").absolute())
+        self.assertEqual(self.controller.calls[-1], ("local", (Path("/tmp/draft-folder").absolute(),)))
         pane.table.setCurrentItem(pane._book_items["a"])
         pane.search.setText("No matching title")
         self.assertIsNone(pane.table.currentItem())
@@ -1126,7 +1126,7 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(controller.calls, [])
             preferences.restore.set_result(({"download_root": "/saved/downloads"}, "", PreferenceWarnings()))
             window._poll()
-            self.assertEqual(controller.calls[-1], ("local", (Path("/saved/downloads"),)))
+            self.assertEqual(controller.calls[-1], ("local", (Path("/saved/downloads").absolute(),)))
         finally:
             window.close()
             window.deleteLater()
@@ -1321,7 +1321,7 @@ class GuiTests(unittest.TestCase):
         self.window.library.settings_dialog.apply()
         self.window.library._load_library()
         self.assertEqual(self.controller.calls[-1][0], "library")
-        self.assertEqual(self.controller.calls[-1][1][2], Path("/tmp/user-downloads"))
+        self.assertEqual(self.controller.calls[-1][1][2], Path("/tmp/user-downloads").absolute())
 
     def test_continue_uses_checks_and_sidebar_open_uses_the_highlight(self):
         self.window.library.token.setText(token_fixture())
@@ -1617,7 +1617,7 @@ class GuiTests(unittest.TestCase):
         self.window.library.token.clear()
         self.window.library.root_edit.setText("/tmp/new-root")
         self.window.library.settings_dialog.apply()
-        self.assertEqual(self.controller.root, Path("/tmp/new-root"))
+        self.assertEqual(self.controller.root, Path("/tmp/new-root").absolute())
 
     def test_dynamic_status_and_errors_are_plain_text(self):
         self.assertEqual(self.window.status.textFormat(), Qt.TextFormat.PlainText)
@@ -1966,7 +1966,8 @@ class GuiTests(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
         self.window.settings_action.trigger()
-        self.app.processEvents()
+        self.window.library.settings_dialog.resize(900, 650)
+        self.settle_layout()
         self.assertGreater(self.window.library.token.width(), 400)
         self.assertGreater(self.window.library.root_edit.width(), 400)
         self.assertTrue(self.window.library.settings_dialog.isAncestorOf(self.window.library.token))
@@ -2195,7 +2196,7 @@ class GuiTests(unittest.TestCase):
             session.restore.result()
             self.window.preferences = session
             self.window._poll_settings()
-            self.assertEqual(self.window.library.root_edit.text(), "/saved/downloads")
+            self.assertEqual(self.window.library.root_edit.text(), str(Path("/saved/downloads").absolute()))
             self.assertEqual(self.window.library.token.text(), token_fixture())
             self.assertFalse(self.window.library.settings_dialog.applied.include_cover)
             self.assertFalse(self.window.library.settings_dialog.include_cover.isChecked())
@@ -2205,7 +2206,7 @@ class GuiTests(unittest.TestCase):
             self.window.library.settings_dialog.apply()
             self.window.close()
             self.assertEqual(self.window.library.token.text(), "")
-            self.assertEqual(store.load()[0]["download_root"], "/tmp/changed-downloads")
+            self.assertEqual(store.load()[0]["download_root"], str(Path("/tmp/changed-downloads").absolute()))
             self.assertIs(store.load()[0]["include_cover_art"], False)
             credentials.save.assert_not_called()  # Clearing the widget on exit does not delete the saved cookie.
 

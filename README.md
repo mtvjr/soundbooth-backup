@@ -259,8 +259,9 @@ Runner labels follow GitHub’s latest OS images rather than immutable VM images
 and FFmpeg and native libraries installed through apt, Chocolatey, and Homebrew
 still follow their package repositories. Their full dependency trees are not frozen.
 The workflow prints FFmpeg/ffprobe versions for diagnosis. Python patch pins use
-versions available across all three platforms; older Python branches may have newer
-source-only security releases without matching runner binaries.
+uv-managed interpreters across all platforms, avoiding Ubuntu-specific
+`actions/setup-python` binary availability. Older Python branches may have newer
+source-only security releases beyond the pinned patches.
 
 To update dependencies, edit the exact versions in `pyproject.toml`, run `uv lock`,
 and validate the changes. Update Python patch versions, uv, and Action release tags
@@ -279,6 +280,17 @@ uv run --locked python -m unittest discover -s tests -v
 # Include native Qt regressions in a headless test run:
 QT_QPA_PLATFORM=offscreen uv run --locked --extra gui python -m unittest discover -s tests -v
 ```
+
+For a local run using the same Python selection as CI, set `UV_PYTHON` to a
+matrix patch version and `UV_MANAGED_PYTHON=1` before the commands above; run
+`uv python install` first. Use a separate `UV_PROJECT_ENVIRONMENT` for each
+Python version to avoid replacing your development environment.
+
+These commands execute repository code with your user permissions; a virtual
+environment isolates packages, not access to files or credentials. Use a disposable
+VM without credentials or personal-library mounts for untrusted code. Linux checks
+can run in a disposable Linux VM/container, but Windows and macOS behavior requires
+those operating systems. Local runs do not replace the hosted matrix.
 
 Tests generate their own MP3/artwork fixtures and use mocked HTTP responses. They do not need your token or download purchased audio. The media tests need FFmpeg/ffprobe; inspect test skips if running without them.
 

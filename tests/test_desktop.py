@@ -488,7 +488,7 @@ class DesktopTests(unittest.TestCase):
             self.controller.backup("secret", ["a", "b"], self.root)
             state = self.wait_idle()
         self.assertEqual(state.phase, "failed")
-        self.assertEqual(state.outputs, ("/saved/manifest.json",))
+        self.assertEqual(state.outputs, (str(Path("/saved/manifest.json")),))
         self.assertIn("resume-me", "\n".join(state.logs))
         self.assertIn("Back up selected", state.error)
         self.assertFalse(state.busy)
@@ -540,7 +540,7 @@ class DesktopTests(unittest.TestCase):
         ):
             self.controller._resume_run("", "offline-run", self.root, NetworkSettings())
             state = self.controller.snapshot()
-        self.assertEqual(state.outputs, ("/completed/manifest.json",))
+        self.assertEqual(state.outputs, (str(Path("/completed/manifest.json")),))
 
     def test_verify_checks_only_requested_books_and_continues_after_failure(self):
         entries = self.entries + [LibraryEntry(id="c", title="Unchecked book")]
