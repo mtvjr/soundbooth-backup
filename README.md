@@ -247,7 +247,7 @@ Abandonment releases resumability pins; it does not itself remove completed back
 The GitHub Actions workflow in `.github/workflows/tests.yml` tests Python 3.12–3.15
 on the latest GitHub-hosted Ubuntu, Windows, and macOS runner images, plus an
 explicit macOS 26 runner for the minimum supported Mac version (Apple Silicon).
-This produces 16 test jobs. The two Mac labels can temporarily resolve to the same
+This produces 16 test jobs, plus one shared quality job and one package build job. The two Mac labels can temporarily resolve to the same
 OS release; the explicit target preserves minimum-version coverage as latest advances. Actions
 follow major release tags. Python patch versions, uv, and direct Python dependencies
 are pinned. `uv.lock`
@@ -262,6 +262,16 @@ The workflow prints FFmpeg/ffprobe versions for diagnosis. Python patch pins use
 uv-managed interpreters across all platforms, avoiding Ubuntu-specific
 `actions/setup-python` binary availability. Older Python branches may have newer
 source-only security releases beyond the pinned patches.
+
+Pull requests run the full workflow, including PRs targeting another branch in a
+native stack. Pushes run it only on `main`, avoiding a second matrix for each PR
+commit. Manual runs remain available. A newer run cancels the superseded run for
+the same PR or branch. Each test job has a 20-minute execution limit; shared
+quality and package jobs have 10-minute limits (runner queue time is separate).
+Formatting, lint, and offline notice validation run once. Type checks remain in
+the platform/Python matrix. The package job builds the source distribution and a
+wheel, installs the wheel into a clean environment, checks dependencies, and
+exercises the CLI and bundled resources outside the source checkout.
 
 To update dependencies, edit the exact versions in `pyproject.toml`, run `uv lock`,
 and validate the changes. Update Python patch versions, uv, and Action release tags
