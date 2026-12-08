@@ -1677,7 +1677,7 @@ class GuiTests(unittest.TestCase):
             root = Path(temporary)
             cache = PreviewCache(root)
             cache.save(entry, Preview(book, data))
-            thumbnail = _read_thumbnail(root, entry, digest)
+            thumbnail = _read_thumbnail(root, entry)
             self.assertEqual(thumbnail.size(), QSize(128, 128))
             for x, y in ((0, 0), (127, 0), (0, 127), (127, 127)):
                 self.assertEqual(thumbnail.pixelColor(x, y), QColor("green"))
@@ -1686,13 +1686,12 @@ class GuiTests(unittest.TestCase):
             self.controller.state = replace(self.controller.state, cover_versions=((entry.id, digest),))
             main_thread = threading.get_ident()
             threads = []
-            original = PreviewCache.read
 
-            def read(cache, entry, **kwargs):
+            def read(root, entry):
                 threads.append(threading.get_ident())
-                return original(cache, entry, **kwargs)
+                return _read_thumbnail(root, entry)
 
-            with patch("soundbooth_backup.gui_thumbnails.PreviewCache.read", side_effect=read, autospec=True):
+            with patch("soundbooth_backup.gui_thumbnails._read_thumbnail", side_effect=read):
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
                     self.window._poll()
@@ -1710,9 +1709,18 @@ class GuiTests(unittest.TestCase):
                 self.window._poll()
                 self.assertEqual(pane._book_items[entry.id].icon(0).cacheKey(), icon_key)
                 self.assertEqual(len(threads), calls)
+            # Replacing the artwork leaves metadata's original checksum untouched.
+            image.fill(QColor("purple"))
+            self.assertTrue(image.save(str(cache.cover_path(entry)), "PNG"))
+            self.assertEqual(_read_thumbnail(root, entry).pixelColor(64, 64), QColor("purple"))
+            self.assertEqual(cache.read(entry).cover, cache.cover_path(entry).read_bytes())
+            cache.cover_path(entry).unlink()
+            self.assertTrue(_read_thumbnail(root, entry).isNull())
+            with cache.cover_path(entry).open("wb") as stream:
+                stream.truncate(8 * 1024**2 + 1)
+            self.assertTrue(_read_thumbnail(root, entry).isNull())
             cache.save(entry, Preview(book, b"not an image"))
-            invalid_digest = hashlib.sha256(b"not an image").hexdigest()
-            self.assertTrue(_read_thumbnail(root, entry, invalid_digest).isNull())
+            self.assertTrue(_read_thumbnail(root, entry).isNull())
             self.controller.change_root(root / "other")
             pane.settings_dialog.restore_preferences(self.controller.root, "", True)
             self.controller.state = replace(self.controller.state, cover_versions=())
