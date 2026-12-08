@@ -1,31 +1,29 @@
 """Square tree artwork decoded off the GUI thread from the existing preview cache."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
-import hashlib
 from importlib.resources import files
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QImage, QImageReader, QPixmap
 
 from .models import LibraryEntry
 from .errors import BackupError
-from .previews import PreviewCache
+from .previews import MAX_COVER_BYTES, PreviewCache
 
 CoverKey = tuple[Path, LibraryEntry, str]
 
 
-def _read_thumbnail(root: Path, entry: LibraryEntry, digest: str) -> QImage:
+def _read_thumbnail(root: Path, entry: LibraryEntry) -> QImage:
     try:
-        preview = PreviewCache(root).read(entry)
-    except BackupError:
+        path = PreviewCache(root).cover_path(entry)
+        if path.stat().st_size > MAX_COVER_BYTES:
+            return QImage()
+    except (BackupError, OSError):
         return QImage()
-    if preview is None or not preview.cover or hashlib.sha256(preview.cover).hexdigest() != digest:
-        return QImage()
-    buffer = QBuffer()
-    buffer.setData(preview.cover)
-    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-    reader = QImageReader(buffer)
+    # Let Qt own the input device: Python QBuffer callbacks can deadlock
+    # against GUI icon loading in PySide6 6.12.1. Artwork may be user-replaced.
+    reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     size = reader.size()
     if not size.isValid() or size.width() * size.height() > 16_000_000:
@@ -63,7 +61,7 @@ class CoverThumbnails:
                 self._pending.pop(key).cancel()
         for key in wanted:
             if key not in self._icons and key not in self._pending:
-                self._pending[key] = self._executor.submit(_read_thumbnail, *key)
+                self._pending[key] = self._executor.submit(_read_thumbnail, key[0], key[1])
         for key, future in tuple(self._pending.items()):
             if future.done():
                 image = future.result()

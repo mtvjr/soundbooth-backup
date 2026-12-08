@@ -24,6 +24,9 @@ class PreviewCache:
     def __init__(self, root: Path):
         self.root = BackupLayout(root).storage_root
 
+    def cover_path(self, entry: LibraryEntry) -> Path:
+        return safe_path(self.root, f"previews/{entry.id}/cover")
+
     def read(self, entry: LibraryEntry, *, backup: Path | None = None) -> Preview | None:
         metadata = safe_path(self.root, f"previews/{entry.id}/metadata.json")
         try:
@@ -40,14 +43,12 @@ class PreviewCache:
                 return None
             cover = b""
             if value["cover_sha256"]:
-                path = safe_path(self.root, f"previews/{entry.id}/cover")
+                path = self.cover_path(entry)
                 try:
                     if path.stat().st_size > MAX_COVER_BYTES:
                         return Preview(book, cover_pending=True, synopsis_state=state)
                     cover = path.read_bytes()
                 except FileNotFoundError:
-                    return Preview(book, cover_pending=True, synopsis_state=state)
-                if hashlib.sha256(cover).hexdigest() != value["cover_sha256"]:
                     return Preview(book, cover_pending=True, synopsis_state=state)
             return Preview(book, cover, value.get("cover_pending", False), state)
         except (OSError, ValueError, TypeError, KeyError):
@@ -57,7 +58,7 @@ class PreviewCache:
         if len(preview.cover) > MAX_COVER_BYTES:
             raise ValueError("Preview artwork exceeds the size limit")
         if preview.cover:
-            write_bytes(safe_path(self.root, f"previews/{entry.id}/cover"), preview.cover)
+            write_bytes(self.cover_path(entry), preview.cover)
         write_json(
             safe_path(self.root, f"previews/{entry.id}/metadata.json"),
             {

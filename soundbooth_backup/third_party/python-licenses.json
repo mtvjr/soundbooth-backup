@@ -6,7 +6,7 @@
     "Name": "PySide6_Essentials",
     "NoticeText": "UNKNOWN",
     "URL": "https://pyside.org",
-    "Version": "6.12.0"
+    "Version": "6.12.1"
   },
   {
     "Author": "Adrian Garcia Badaracco <1755071+adriangb@users.noreply.github.com>, Samuel Colvin <s@muelcolvin.com>, Zac Hatfield-Dodds <zac@zhd.dev>",
@@ -159,7 +159,7 @@
     "Name": "shiboken6",
     "NoticeText": "UNKNOWN",
     "URL": "https://pyside.org",
-    "Version": "6.12.0"
+    "Version": "6.12.1"
   },
   {
     "Author": "Victorien Plot <contact@vctrn.dev>",
