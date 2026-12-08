@@ -21,7 +21,7 @@ soundbooth-backup = "soundbooth_backup.cli:main"
 
 [project.optional-dependencies]
 gui = [
-    "pyside6-essentials==6.12.0",
+    "pyside6-essentials==6.12.1",
     "keyring==25.7.0",
 ]
 

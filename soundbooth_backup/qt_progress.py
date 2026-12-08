@@ -1,4 +1,4 @@
-"""Native progress presentation and the narrowly gated checkbox renderer."""
+"""Native title and progress presentation."""
 
 from __future__ import annotations
 
@@ -7,14 +7,12 @@ from PySide6.QtCore import (
     Qt,
     QRect,
     QSize,
-    qVersion,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPixmap, QPainter, QPalette
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QStyledItemDelegate,
     QStyleOptionViewItem,
-    QStyleOptionButton,
     QStyle,
 )
 
@@ -22,85 +20,11 @@ from .service import BookProgress
 from .stages import Kind, STAGES, ProgressStatus
 
 
-# FIXME(QTBUG-150017): Remove this delegate and its installation after upgrading
-# PySide6-Essentials to a release containing the Qt 6.12.1 fix and passing the
-# native Cocoa rendering test in tests/test_gui.py. The current PyPI pin is 6.12.0.
-# Upstream: https://qt-project.atlassian.net/browse/QTBUG-150017
-class MacCheckboxDelegate(QStyledItemDelegate):
-    """Paint missing macOS indicators while preserving native tree interaction.
-
-    Qt 6.12.0 reserves the correct item checkbox rect but does not paint it on
-    the affected macOS style. Direct Cocoa painting in a delegate also loses
-    its origin. Render the native checkbox at a local origin, then composite
-    it into the item rect. Model roles, hit testing, and editing stay intact.
-    """
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._checkbox_pixmaps = {}
-
-    def paint(self, painter, option, index):
-        super().paint(painter, option, index)
-        view = QStyleOptionViewItem(option)
-        self.initStyleOption(view, index)
-        self._paint_checkbox(painter, view)
-
-    def _paint_checkbox(self, painter, view):
-        widget = view.widget
-        style = widget.style() if widget is not None else QApplication.style()
-        if (
-            style.objectName() != "macos"
-            or qVersion() != "6.12.0"
-            or not view.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
-        ):
-            return
-        checkbox = QStyleOptionButton()
-        checkbox.rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, view, widget)
-        checkbox.palette = view.palette
-        checkbox.direction = view.direction
-        checkbox.state = view.state & ~(
-            QStyle.StateFlag.State_On
-            | QStyle.StateFlag.State_Off
-            | QStyle.StateFlag.State_NoChange
-            | QStyle.StateFlag.State_HasFocus
-        )
-        checkbox.state |= {
-            Qt.CheckState.Unchecked: QStyle.StateFlag.State_Off,
-            Qt.CheckState.Checked: QStyle.StateFlag.State_On,
-            Qt.CheckState.PartiallyChecked: QStyle.StateFlag.State_NoChange,
-        }[view.checkState]
-        rect = checkbox.rect
-        ratio = painter.device().devicePixelRatioF()
-        key = (
-            view.palette.cacheKey(),
-            checkbox.state.value,
-            view.direction.value,
-            rect.width(),
-            rect.height(),
-            ratio,
-        )
-        image = self._checkbox_pixmaps.get(key)
-        if image is None:
-            image = QPixmap(round(rect.width() * ratio), round(rect.height() * ratio))
-            image.setDevicePixelRatio(ratio)
-            image.fill(Qt.GlobalColor.transparent)
-            checkbox.rect = QRect(0, 0, rect.width(), rect.height())
-            local = QPainter(image)
-            try:
-                style.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorCheckBox, checkbox, local, None)
-            finally:
-                local.end()
-            if len(self._checkbox_pixmaps) >= 64:
-                self._checkbox_pixmaps.clear()
-            self._checkbox_pixmaps[key] = image
-        painter.drawPixmap(rect.topLeft(), image)
-
-
 EPISODE_ROLE = Qt.ItemDataRole.UserRole + 1
 AUTHOR_ROLE = Qt.ItemDataRole.UserRole + 2
 
 
-class TitleDelegate(MacCheckboxDelegate):
+class TitleDelegate(QStyledItemDelegate):
     """Display a title and combined episode/author line with native tree interaction."""
 
     @staticmethod
@@ -138,7 +62,6 @@ class TitleDelegate(MacCheckboxDelegate):
             # branch, checkbox, and cover cannot all fit in a narrow section.
             painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
             style.drawControl(QStyle.ControlElement.CE_ItemViewItem, view, painter, widget)
-            self._paint_checkbox(painter, view)
             selected = bool(view.state & QStyle.StateFlag.State_Selected)
             foreground = view.palette.color(
                 QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text

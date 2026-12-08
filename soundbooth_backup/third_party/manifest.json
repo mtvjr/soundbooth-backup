@@ -2,49 +2,49 @@
   "format_version": 1,
   "inventory": {
     "path": "python-licenses.json",
-    "sha256": "8566936e15b1b3828279153afe7750958b25abbe7d44b15150dc14faaa69e0f3",
+    "sha256": "b00e6e0477c93e57e94366a43469e351d9af718350a3ece5f453a2c6fa69c253",
     "source_url": ""
   },
   "documents": {
     "pyside6-essentials": {
-      "version": "6.12.0",
-      "source_url": "https://github.com/pyside/pyside-setup/tree/v6.12.0",
+      "version": "6.12.1",
+      "source_url": "https://github.com/pyside/pyside-setup/tree/v6.12.1",
       "texts": [
         {
           "path": "licenses/LGPL-3.0-only.txt",
           "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/LGPL-3.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/LGPL-3.0-only.txt"
         },
         {
           "path": "licenses/GPL-2.0-only.txt",
           "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-2.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/GPL-2.0-only.txt"
         },
         {
           "path": "licenses/GPL-3.0-only.txt",
           "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-3.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/GPL-3.0-only.txt"
         }
       ]
     },
     "shiboken6": {
-      "version": "6.12.0",
-      "source_url": "https://github.com/pyside/pyside-setup/tree/v6.12.0",
+      "version": "6.12.1",
+      "source_url": "https://github.com/pyside/pyside-setup/tree/v6.12.1",
       "texts": [
         {
           "path": "licenses/LGPL-3.0-only.txt",
           "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/LGPL-3.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/LGPL-3.0-only.txt"
         },
         {
           "path": "licenses/GPL-2.0-only.txt",
           "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-2.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/GPL-2.0-only.txt"
         },
         {
           "path": "licenses/GPL-3.0-only.txt",
           "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-3.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/GPL-3.0-only.txt"
         }
       ]
     }
@@ -53,28 +53,28 @@
     {
       "id": "qt",
       "name": "Qt",
-      "version": "6.12.0",
+      "version": "6.12.1",
       "license_expression": "LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only",
       "author": "",
       "project_url": "https://www.qt.io",
-      "source_url": "https://github.com/qt/qtbase/tree/v6.12.0",
+      "source_url": "https://github.com/qt/qtbase/tree/v6.12.1",
       "license_text": "",
       "notice_text": "",
       "texts": [
         {
           "path": "licenses/LGPL-3.0-only.txt",
           "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/LGPL-3.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/LGPL-3.0-only.txt"
         },
         {
           "path": "licenses/GPL-2.0-only.txt",
           "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-2.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/GPL-2.0-only.txt"
         },
         {
           "path": "licenses/GPL-3.0-only.txt",
           "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
-          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.0/LICENSES/GPL-3.0-only.txt"
+          "source_url": "https://raw.githubusercontent.com/pyside/pyside-setup/v6.12.1/LICENSES/GPL-3.0-only.txt"
         }
       ]
     }

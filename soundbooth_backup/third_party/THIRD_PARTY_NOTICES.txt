@@ -429,11 +429,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-PySide6_Essentials — 6.12.0
+PySide6_Essentials — 6.12.1
 License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 Author: Qt for Python Team <pyside@qt-project.org>
 Project: https://pyside.org
-Source: https://github.com/pyside/pyside-setup/tree/v6.12.0
+Source: https://github.com/pyside/pyside-setup/tree/v6.12.1
 
                    GNU LESSER GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
@@ -1619,10 +1619,10 @@ Public License instead of this License.  But first, please read
 <http://www.gnu.org/philosophy/why-not-lgpl.html>.
 
 
-Qt — 6.12.0
+Qt — 6.12.1
 License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 Project: https://www.qt.io
-Source: https://github.com/qt/qtbase/tree/v6.12.0
+Source: https://github.com/qt/qtbase/tree/v6.12.1
 
                    GNU LESSER GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
@@ -2808,11 +2808,11 @@ Public License instead of this License.  But first, please read
 <http://www.gnu.org/philosophy/why-not-lgpl.html>.
 
 
-shiboken6 — 6.12.0
+shiboken6 — 6.12.1
 License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 Author: Qt for Python Team <pyside@qt-project.org>
 Project: https://pyside.org
-Source: https://github.com/pyside/pyside-setup/tree/v6.12.0
+Source: https://github.com/pyside/pyside-setup/tree/v6.12.1
 
                    GNU LESSER GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
